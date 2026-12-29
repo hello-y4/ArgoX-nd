@@ -14,5 +14,5 @@ systemctl daemon-reload
 rm -f /etc/sysctl.d/99-argo-node-bbr.conf
 sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
 rm -rf /usr/local/argo-node /etc/argo-node /etc/cloudflared
-rm -f /root/argo-node-summary.txt /root/argo-node-clash.yaml
+rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
 echo "卸载完成（面板 Tunnel 自己删）"

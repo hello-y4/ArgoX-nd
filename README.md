@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo
 
 域名不要加 Access（客户端过不了登录），靠随机路径 + UUID 保护。
 
-汇总写 `/root/argo-node-summary.txt`，Clash 配置写 `/root/argo-node-clash.yaml`。
+汇总写 `/usr/ArgoX-nd-summary.txt`，Clash 配置写 `/usr/ArgoX-nd-clash.yaml`。
 
 ## 卸载
 

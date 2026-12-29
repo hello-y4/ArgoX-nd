@@ -9,8 +9,8 @@
 #   完整路由 9 条，Geodata 每天 04:00 自动更新（Loyalsoldier）。
 #   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
 #   并内置订阅短链服务（本地端口，同样经 Tunnel 路由暴露）。
-#   汇总写 /root/argo-node-summary.txt（600），
-#   Clash 配置写 /root/argo-node-clash.yaml。
+#   汇总写 /usr/ArgoX-nd-summary.txt（600），
+#   Clash 配置写 /usr/ArgoX-nd-clash.yaml。
 #
 # 用法：
 #   sudo bash install-argo-node.sh            # 交互输入
@@ -93,8 +93,8 @@ rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 
 INSTALL_DIR="/usr/local/argo-node"
 CONFIG_DIR="/etc/argo-node"
-SUMMARY="/root/argo-node-summary.txt"
-CLASH_FILE="/root/argo-node-clash.yaml"
+SUMMARY="/usr/ArgoX-nd-summary.txt"
+CLASH_FILE="/usr/ArgoX-nd-clash.yaml"
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
 build_routing_rules() { # $1=出口标签 warp-masque|direct
@@ -800,7 +800,7 @@ do_uninstall() {
   rm -f /etc/sysctl.d/99-argo-node-bbr.conf
   sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
   rm -rf /usr/local/argo-node /etc/argo-node /etc/cloudflared
-  rm -f /root/argo-node-summary.txt /root/argo-node-clash.yaml
+  rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
   log "卸载完成（面板 Tunnel 自己删）"
 }
 do_reboot() {
