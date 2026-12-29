@@ -18,7 +18,7 @@
 #   bash install-argo-node.sh --self-test     # 本地自检（需 jq）
 #
 # 环境变量：
-#   CF_PROTOCOL   cloudflared 协议 quic | http2，默认 quic
+#   CF_PROTOCOL   cloudflared 协议 quic | http2，默认 http2
 #   TUNNEL_MODE   fixed | quick，默认 fixed（quick=临时隧道 trycloudflare，
 #                 不用域名/token，域名随机生成，服务重启会变）
 #   DOMAIN        节点域名（固定模式必填，Tunnel 公共主机名）
@@ -898,7 +898,7 @@ else
   CF_API_TOKEN=""
   log "临时隧道：不用域名和 token，装完生成 trycloudflare 随机域名（服务重启会变）"
 fi
-prompt_yn CF_PROTOCOL "cloudflared 协议" "quic（默认）" "http2" "quic" "http2"
+prompt_yn CF_PROTOCOL "cloudflared 协议" "http2（默认，稳定）" "quic（快）" "http2" "quic"
 case "$CF_PROTOCOL" in quic|http2) ;; *) die "CF_PROTOCOL 只能是 quic/http2" ;; esac
 prompt PREFERRED_HOST "优选地址（server，SNI/Host 仍为隧道域名）" "cloudflare.182682.xyz"
 prompt PREFERRED_HOST2 "备用优选地址" "www.shopify.com"
