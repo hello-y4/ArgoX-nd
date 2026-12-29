@@ -1133,6 +1133,7 @@ if [[ "$EXISTING" == 1 ]]; then
   [[ -f "$CONFIG_DIR/config.json" ]] && cp -a "$CONFIG_DIR/config.json" "$BACKUP_DIR/"
   [[ -f "$SUMMARY" ]] && cp -a "$SUMMARY" "$BACKUP_DIR/"
   log "旧配置已备份到 $BACKUP_DIR"
+  ls -d /root/argo-node-backup-* 2>/dev/null | sort | head -n -3 | xargs -r rm -rf
   systemctl stop argo-node || true
 fi
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
