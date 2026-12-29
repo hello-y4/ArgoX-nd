@@ -5,7 +5,8 @@
 #   节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1
 #   本地端口，经 Cloudflare Tunnel（Argo）暴露，客户端连域名 443 + TLS。
 #   不需要证书、不需要 REALITY/Hy2，节点端口不对外开放。
-#   出口默认 warp-masque（脚本直连 Cloudflare 注册 WARP 设备）；
+#   出口固定 warp-masque（脚本直连 Cloudflare 注册 WARP 设备，不询问；
+#   环境变量 WARP_MODE=direct 可预设直连）；
 #   完整路由 9 条，Geodata 每天 04:00 自动更新（Loyalsoldier）。
 #   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
 #   并内置订阅短链服务（本地端口，同样经 Tunnel 路由暴露）。
@@ -34,7 +35,7 @@
 #   XHTTP_PORT    XHTTP 本地端口，默认 10002（只监听 127.0.0.1）
 #   WS_PATH       WS 路径（默认随机 16 位，可预设）
 #   XHTTP_PATH    XHTTP 路径（默认随机 16 位，可预设）
-#   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque
+#   WARP_MODE     出口固定 warp-masque，不询问；预设 direct 可改直连
 #                 （注册复用，存 /etc/argo-node/warp-reg.json）
 #   ROUTING_MODE  full | none，默认 full
 #   XRAY_VERSION  默认 latest，可填 v26.12.22
@@ -977,7 +978,7 @@ XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 16)}"; XHTTP_PATH="${XHTTP_PATH#/}"; XHTT
 if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PATH" == "$XHTTP_PATH" ]]; then
   die "WS 与 XHTTP 路径不能相同（Tunnel 靠路径分流）"
 fi
-prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
+WARP_MODE="${WARP_MODE:-warp-masque}"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
 prompt_yn SUB_MODE "订阅短链" "开启" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
