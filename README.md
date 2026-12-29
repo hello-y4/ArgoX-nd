@@ -6,7 +6,7 @@
 - 优选地址：server 默认 cloudflare.182682.xyz:443（可改），备用 www.shopify.com:443 生成第二组节点（-优选2），SNI/Host 仍为隧道域名
 - 节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1 本地端口，经 Cloudflare Tunnel 暴露，客户端连域名 443 + TLS
 - 不需要证书、不需要 REALITY/Hy2，节点端口不对外开放，不用放行安全组
-- 出口固定 warp-masque（不询问，脚本直连 Cloudflare 注册 WARP 设备，注册复用存 /etc/argo-node/warp-reg.json，失败回退直连并警告），完整 9 条路由（语音/STUN 与兜底走 warp），Geodata 每天 04:00 自动更新
+- 出口默认 warp-masque（询问可选直连，脚本直连 Cloudflare 注册 WARP 设备，注册复用存 /etc/argo-node/warp-reg.json，失败回退直连并警告），完整 9 条路由（语音/STUN 与兜底走 warp），Geodata 每天 04:00 自动更新
 - 内置订阅短链服务：本地端口 + 自定义路径，v2rayN / Clash 两条，同样经 Tunnel 路由暴露，装完打印二维码
 - 隧道两种模式：固定隧道（自有域名；给 CF API token 全自动建 Tunnel + 路径路由 + CNAME + 注册 cloudflared，不给则手动建 Tunnel 填 Tunnel token）/ 临时隧道（trycloudflare quick tunnel，不用域名和 token，随机域名，本地路径分流代理转发 WS/XHTTP/订阅；服务重启域名会变，链接作废需重跑）
 - 安装成功后自动清理残余：/tmp 临时/下载文件、/root 与 /tmp 的 wget 副本（*.sh.1 等）、旧备份目录（xray-node-backup-* / argo-node-backup-*）；汇总、Clash 配置、证书、配置不动

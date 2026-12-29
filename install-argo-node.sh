@@ -5,8 +5,8 @@
 #   节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1
 #   本地端口，经 Cloudflare Tunnel（Argo）暴露，客户端连域名 443 + TLS。
 #   不需要证书、不需要 REALITY/Hy2，节点端口不对外开放。
-#   出口固定 warp-masque（脚本直连 Cloudflare 注册 WARP 设备，不询问，
-#   注册复用存 /etc/argo-node/warp-reg.json，失败回退直连）；
+#   出口默认 warp-masque（可询问选直连；脚本直连 Cloudflare 注册 WARP
+#   设备，注册复用存 /etc/argo-node/warp-reg.json，失败回退直连）；
 #   完整路由 9 条，Geodata 每天 04:00 自动更新（Loyalsoldier）。
 #   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
 #   并内置订阅短链服务（本地端口，同样经 Tunnel 路由暴露）。
@@ -35,6 +35,7 @@
 #   XHTTP_PORT    XHTTP 本地端口，默认 10002（只监听 127.0.0.1）
 #   WS_PATH       WS 路径（默认随机 16 位，可预设）
 #   XHTTP_PATH    XHTTP 路径（默认随机 16 位，可预设）
+#   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque
 #   ROUTING_MODE  full | none，默认 full
 #   XRAY_VERSION  默认 latest，可填 v26.12.22
 #   SUB_MODE      订阅短链服务 on | off，默认 on
@@ -48,7 +49,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.6"
+SCRIPT_VERSION="0.3.7"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -981,6 +982,12 @@ XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 16)}"; XHTTP_PATH="${XHTTP_PATH#/}"; XHTT
 if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PATH" == "$XHTTP_PATH" ]]; then
   die "WS 与 XHTTP 路径不能相同（Tunnel 靠路径分流）"
 fi
+prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
+case "$WARP_MODE" in
+  warp-masque|masque) WARP_MODE="warp-masque" ;;
+  direct|none|直连) WARP_MODE="direct" ;;
+  *) die "出口只能选 warp-masque 或 direct（直连）" ;;
+esac
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
 prompt_yn SUB_MODE "订阅短链" "开启" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
@@ -1040,7 +1047,7 @@ ui_title "搭建计划"
 cat <<EOF
   ${C_BOLD}节点${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时域名（trycloudflare，装完生成）:443" || echo "$DOMAIN:443")（经 Cloudflare Tunnel，本地只监听 127.0.0.1）
   ${C_BOLD}协议${C_RESET}    $NODE_DESC
-  ${C_BOLD}出口${C_RESET}    warp-masque（固定开启，注册失败回退直连）
+  ${C_BOLD}出口${C_RESET}    $([[ "$WARP_MODE" == warp-masque ]] && echo "warp-masque（注册 WARP 设备，兜底/STUN 走 WARP，失败回退直连）" || echo "VPS 直连")
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
   ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ "$CF_AUTO" == 1 ]] && echo "固定隧道全自动：建 Tunnel ${TUNNEL_NAME:-} + 路径路由 + CNAME + 注册 cloudflared（$CF_PROTOCOL）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务，路由装完手动加" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装），路由装完手动加")))
@@ -1139,7 +1146,7 @@ done
 # ---------- 生成凭据 ----------
 CLIENT_UUID="$("$INSTALL_DIR/xray" uuid)"
 
-# ---------- WARP MASQUE 注册（固定开启，不询问；失败回退直连） ----------
+# ---------- WARP MASQUE 注册（默认开启，可选直连；失败回退直连） ----------
 EXIT_TAG="direct"
 WARP_OUTBOUND_FILE=""
 WARP_FAIL=""
@@ -1192,6 +1199,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     >"$TMPDIR_WORK/warp-reg.json" || return 1
   jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
 }
+if [[ "$WARP_MODE" == warp-masque ]]; then
 if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && jq -e '.publicKey and (.address | length > 0)' "$CONFIG_DIR/warp-reg.json" >/dev/null 2>&1; then
   cp -a "$CONFIG_DIR/warp-reg.json" "$TMPDIR_WORK/warp-reg.json"
   log "复用已有 WARP 设备注册（出口保持不变）"
@@ -1207,6 +1215,7 @@ elif register_warp_masque; then
 else
   WARP_FAIL="WARP 注册失败，出口回退直连"
   warn "$WARP_FAIL"
+fi
 fi
 
 # ---------- 写配置并校验 ----------
