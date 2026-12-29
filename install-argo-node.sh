@@ -47,7 +47,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.3"
+SCRIPT_VERSION="0.3.4"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -173,7 +173,7 @@ build_xray_config() {
                    decryption: "none"},
         streamSettings: {
           network: "xhttp", security: "none",
-          xhttpSettings: {path: $xhttpPath, host: "", mode: "auto", xPaddingBytes: "100-1000"}
+          xhttpSettings: {path: $xhttpPath, host: "", mode: "packet-up", xPaddingBytes: "100-1000", noSSEHeader: true}
         },
         sniffing: {enabled: true,
                    destOverride: ["http", "tls", "quic", "fakedns"],
@@ -199,7 +199,7 @@ build_ws_link() { # $1=优选地址 $2=名称后缀
     "$CLIENT_UUID" "${1:-$PREFERRED_HOST}" "$DOMAIN" "$DOMAIN" "$WS_PATH" "${2:-}"
 }
 build_xhttp_link() { # $1=优选地址 $2=名称后缀
-  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=xhttp&host=%s&path=%%2F%s&mode=auto&extra=%%7B%%22xPaddingBytes%%22%%3A%%22100-1000%%22%%7D#argo-xhttp%s' \
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=xhttp&host=%s&path=%%2F%s&mode=packet-up&extra=%%7B%%22xPaddingBytes%%22%%3A%%22100-1000%%22%%7D#argo-xhttp%s' \
     "$CLIENT_UUID" "${1:-$PREFERRED_HOST}" "$DOMAIN" "$DOMAIN" "$XHTTP_PATH" "${2:-}"
 }
 
@@ -247,7 +247,7 @@ EOF
     xhttp-opts:
       path: /$XHTTP_PATH
       host: $DOMAIN
-      mode: auto
+      mode: packet-up
       x-padding-bytes: "100-1000"
 EOF
   fi
@@ -473,7 +473,7 @@ YAML
 
 # 订阅短链服务（python3 标准库，只认两条精确路径，其余 404，不记访问日志）
 # ---------- Tunnel ingress（固定模式全自动，同域名靠路径分流） ----------
-# path 是正则：WS/订阅精确匹配，XHTTP 允许子路径（mode auto 会带会话路径）。
+# path 是正则：WS/订阅精确匹配，XHTTP 允许子路径（packet-up 带会话路径）。
 build_ingress_json() {
   local sub_on=0; [[ "${SUB_MODE:-off}" == on ]] && sub_on=1
   jq -n --arg host "$DOMAIN" \
@@ -628,7 +628,8 @@ if [[ "$SELF_TEST" == 1 ]]; then
     and .inbounds[0].streamSettings.wsSettings.maxEarlyData == 2048
     and .inbounds[1].listen == "127.0.0.1"
     and .inbounds[1].streamSettings.network == "xhttp"
-    and .inbounds[1].streamSettings.xhttpSettings.mode == "auto"
+    and .inbounds[1].streamSettings.xhttpSettings.mode == "packet-up"
+    and .inbounds[1].streamSettings.xhttpSettings.noSSEHeader == true
     and .inbounds[1].streamSettings.xhttpSettings.xPaddingBytes == "100-1000"
     and (.routing.rules | length) == 9
     and .routing.rules[-1].outboundTag == "direct"
@@ -640,9 +641,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   ROUTING_MODE="full"
   build_ws_link | grep 'type=ws&host=node.example.com&path=%2Fwstestpath%3Fed%3D2048' >/dev/null
   build_ws_link | grep 'alpn=http%2F1.1' >/dev/null
-  build_xhttp_link | grep 'type=xhttp&host=node.example.com&path=%2Fxhttptestpath&mode=auto&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D' >/dev/null
+  build_xhttp_link | grep 'type=xhttp&host=node.example.com&path=%2Fxhttptestpath&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D' >/dev/null
   build_clash_yaml | grep 'name: "argo-ws"' >/dev/null
   build_clash_yaml | grep 'name: "argo-xhttp"' >/dev/null
+  build_clash_yaml | grep 'mode: packet-up' >/dev/null
   build_clash_yaml | grep 'x-padding-bytes: "100-1000"' >/dev/null
   build_clash_yaml | grep 'path: /wstestpath?ed=2048' >/dev/null
   build_clash_yaml | grep 'max-early-data: 2048' >/dev/null
