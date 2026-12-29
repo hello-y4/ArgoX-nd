@@ -49,7 +49,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.0"
+SCRIPT_VERSION="0.3.1"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -787,7 +787,7 @@ SYSCTL_EOF
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、cloudflared 服务及 /etc/cloudflared（含 token 配置）、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
-  echo "保留：/root/argo-node-backup-* 备份；Cloudflare 面板里的 Tunnel 与路由要自己删"
+  echo "Cloudflare 面板里的 Tunnel 与路由要自己删"
   local ans=""
   read -r -p "输入 yes 确认删除: " ans || true
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
@@ -801,7 +801,7 @@ do_uninstall() {
   sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
   rm -rf /usr/local/argo-node /etc/argo-node /etc/cloudflared
   rm -f /root/argo-node-summary.txt /root/argo-node-clash.yaml
-  log "卸载完成（备份保留；面板 Tunnel 自己删）"
+  log "卸载完成（面板 Tunnel 自己删）"
 }
 do_reboot() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
@@ -1072,7 +1072,7 @@ esac
 EXISTING=0
 [[ -x "$INSTALL_DIR/xray" ]] && EXISTING=1
 if [[ "$EXISTING" == 1 ]]; then
-  log "检测到已有 argo-node 安装：默认全新重装（旧配置先备份，全部凭据重新生成）"
+  log "检测到已有 argo-node 安装：默认全新重装（直接覆盖，全部凭据重新生成）"
 fi
 
 # 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留
@@ -1127,15 +1127,7 @@ mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
 
-if [[ "$EXISTING" == 1 ]]; then
-  BACKUP_DIR="/root/argo-node-backup-$(date +%Y%m%d%H%M%S)"
-  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-  [[ -f "$CONFIG_DIR/config.json" ]] && cp -a "$CONFIG_DIR/config.json" "$BACKUP_DIR/"
-  [[ -f "$SUMMARY" ]] && cp -a "$SUMMARY" "$BACKUP_DIR/"
-  log "旧配置已备份到 $BACKUP_DIR"
-  ls -d /root/argo-node-backup-* 2>/dev/null | sort | head -n -3 | xargs -r rm -rf
-  systemctl stop argo-node || true
-fi
+[[ "$EXISTING" == 1 ]] && systemctl stop argo-node || true
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
@@ -1225,11 +1217,6 @@ build_xray_config "$WARP_OUTBOUND_FILE" >"$TMPDIR_WORK/config.json"
 if ! "$INSTALL_DIR/xray" run -test -config "$TMPDIR_WORK/config.json" \
      >"$TMPDIR_WORK/xray-test.log" 2>&1; then
   cat "$TMPDIR_WORK/xray-test.log" >&2
-  if [[ "$EXISTING" == 1 && -f "$BACKUP_DIR/config.json" ]]; then
-    cp -a "$BACKUP_DIR/config.json" "$CONFIG_DIR/config.json"
-    systemctl restart argo-node || true
-    die "新配置被 Xray 拒绝，已回滚旧配置并重启"
-  fi
   die "配置被 Xray 拒绝，已停止（上方是内核报错）"
 fi
 log "Xray 配置校验通过"

@@ -43,5 +43,5 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo
 curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
 ```
 
-列清单确认后删除服务和配置，保留备份目录；面板里的 Tunnel 与路由自己删。
+列清单确认后删除服务和配置；面板里的 Tunnel 与路由自己删。
 
