@@ -47,7 +47,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.4"
+SCRIPT_VERSION="0.3.5"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -1286,15 +1286,34 @@ QUICK_SVC_EOF
 elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   install_cloudflared
   log "注册 cloudflared 服务（token 不打印）"
+  # 不用 cloudflared service install：带 --protocol 时可能退出 0 却没生成 unit，
+  # 随后 restart 报 Unit not found。自写 unit，token 放 600 环境文件。
   cloudflared service uninstall >/dev/null 2>&1 || true
-  if ! cloudflared service install --protocol "$CF_PROTOCOL" "$TUNNEL_TOKEN" \
-       >"$TMPDIR_WORK/cf-install.log" 2>&1; then
-    sed "s|$TUNNEL_TOKEN|***|g" "$TMPDIR_WORK/cf-install.log" >&2
-    die "cloudflared 服务注册失败，检查 Tunnel token（上方为报错，token 已打码）"
-  fi
+  mkdir -p "$CONFIG_DIR"
+  printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >"$CONFIG_DIR/cloudflared.env"
+  chmod 600 "$CONFIG_DIR/cloudflared.env"
+  cat >/etc/systemd/system/cloudflared.service <<CF_SVC_EOF
+[Unit]
+Description=Cloudflare Tunnel (ArgoX-nd)
+After=network.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=$CONFIG_DIR/cloudflared.env
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --protocol $CF_PROTOCOL run --token \${TUNNEL_TOKEN}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+CF_SVC_EOF
+  systemctl daemon-reload
   systemctl enable cloudflared >/dev/null 2>&1 || true
   _cf_since="$(date '+%Y-%m-%d %H:%M:%S')"
-  systemctl restart cloudflared
+  systemctl restart cloudflared \
+    || { journalctl -u cloudflared -n 20 --no-pager >&2 || true; \
+         warn "cloudflared 启动失败，查上方日志；节点本地服务不受影响"; }
   _cf_ok=0
   for _i in $(seq 1 10); do
     sleep 2
