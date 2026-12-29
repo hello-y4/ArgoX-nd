@@ -5,7 +5,8 @@
 #   节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1
 #   本地端口，经 Cloudflare Tunnel（Argo）暴露，客户端连域名 443 + TLS。
 #   不需要证书、不需要 REALITY/Hy2，节点端口不对外开放。
-#   出口 VPS 直连；
+#   出口固定 warp-masque（脚本直连 Cloudflare 注册 WARP 设备，不询问，
+#   注册复用存 /etc/argo-node/warp-reg.json，失败回退直连）；
 #   完整路由 9 条，Geodata 每天 04:00 自动更新（Loyalsoldier）。
 #   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
 #   并内置订阅短链服务（本地端口，同样经 Tunnel 路由暴露）。
@@ -47,7 +48,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.5"
+SCRIPT_VERSION="0.3.6"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -104,8 +105,8 @@ SUMMARY="/usr/ArgoX-nd-summary.txt"
 CLASH_FILE="/usr/ArgoX-nd-clash.yaml"
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
-build_routing_rules() { # 出口一律 direct（VPS 直连）
-  jq -n '
+build_routing_rules() { # $1=出口标签 warp-masque|direct
+  jq -n --arg exit "$1" '
   [
     {type: "field", comment: "拦截53,853端口",
      ip: ["geoip:cn"], port: "53,853", network: "tcp,udp",
@@ -122,10 +123,12 @@ build_routing_rules() { # 出口一律 direct（VPS 直连）
      domain: ["geosite:cn", "regexp:.*\\.cn$"], outboundTag: "direct"},
     {type: "field", comment: "国内IP直连",
      ip: ["geoip:cn"], outboundTag: "direct"},
-    {type: "field", comment: "语音/STUN 直连",
-     network: "udp", port: "3478,5349,19302-19309", outboundTag: "direct"},
-    {type: "field", comment: "兜底直连",
-     network: "tcp,udp", outboundTag: "direct"}
+    {type: "field",
+     comment: (if $exit == "warp-masque" then "语音/STUN 走 WARP" else "语音/STUN 直连" end),
+     network: "udp", port: "3478,5349,19302-19309", outboundTag: $exit},
+    {type: "field",
+     comment: (if $exit == "warp-masque" then "兜底走 WARP" else "兜底直连" end),
+     network: "tcp,udp", outboundTag: $exit}
   ]'
 }
 
@@ -141,15 +144,44 @@ build_geodata_config() {
   }'
 }
 
-# 完整 Xray 配置。入站只监听 127.0.0.1，出口 VPS 直连，
-# TLS 在 Cloudflare 边缘终结，本地是明文 HTTP（WS/XHTTP）。
+
+# 由 WARP 注册结果 JSON 生成 warp-masque 出站（$1=注册结果文件）
+build_warp_outbound() {
+  jq '
+    (.endpoint // "162.159.198.2") as $ep
+    | {
+        tag: "warp-masque", protocol: "masque",
+        settings: {address: $ep, port: 443,
+                   remoteDNS: ["1.1.1.1", "2606:4700:4700::1111"]},
+        streamSettings: {
+          network: "masque", method: "masque", security: "tls",
+          masqueSettings: {warp: {
+            privateKey: .privateKey,
+            publicKey: .publicKey,
+            address: [.address[]
+              | if contains("/") then .
+                elif contains(":") then . + "/128" else . + "/32" end]
+          }},
+          tlsSettings: {serverName: "consumer-masque.cloudflareclient.com",
+                        alpn: ["h3"], fingerprint: "chrome"}
+        }
+      }' "$1"
+}
+
+# 完整 Xray 配置。$1=warp 出站文件（可空）；出口标签由 EXIT_TAG 决定，
+# 没有 warp 出站时 EXIT_TAG 必须是 direct，路由里不许出现 warp-masque。
+# 入站只监听 127.0.0.1，TLS 在 Cloudflare 边缘终结，本地明文 HTTP。
 build_xray_config() {
+  local warp_file="${1:-}"
+  local warp_json='[]'
+  [[ -n "$warp_file" && -f "$warp_file" ]] && warp_json="[$(cat "$warp_file")]"
   jq -n \
     --arg uuid "$CLIENT_UUID" \
     --arg wsPath "/$WS_PATH" --arg xhttpPath "/$XHTTP_PATH" \
     --argjson wsPort "${WS_PORT:-10001}" --argjson xhttpPort "${XHTTP_PORT:-10002}" \
     --argjson needWs "${NEED_WS:-1}" --argjson needXhttp "${NEED_XHTTP:-1}" \
-    --argjson rules "$(build_routing_rules)" \
+    --argjson warpOutbounds "$warp_json" \
+    --argjson rules "$(build_routing_rules "$EXIT_TAG")" \
     --argjson geodata "$(build_geodata_config)" \
     --arg routingMode "$ROUTING_MODE" '
   {
@@ -180,10 +212,11 @@ build_xray_config() {
                    metadataOnly: false, routeOnly: false}
       }] else [] end)
     ),
-    outbounds: [
-      {tag: "direct", protocol: "freedom"},
-      {tag: "blocked", protocol: "blackhole"}
-    ],
+    outbounds: (
+      [{tag: "direct", protocol: "freedom"},
+       {tag: "blocked", protocol: "blackhole"}]
+      + $warpOutbounds
+    ),
     routing: {
       domainStrategy: "IPIfNonMatch",
       rules: (if $routingMode == "full" then $rules
@@ -619,8 +652,8 @@ if [[ "$SELF_TEST" == 1 ]]; then
   CLIENT_UUID="00000000-0000-4000-8000-000000000000"
   DOMAIN="node.example.com" PREFERRED_HOST="cloudflare.182682.xyz" PREFERRED_HOST2="www.shopify.com" WS_PORT=10001 XHTTP_PORT=10002 NEED_WS=1 NEED_XHTTP=1
   WS_PATH="wstestpath" XHTTP_PATH="xhttptestpath"
-  ROUTING_MODE="full"
-  build_xray_config | jq -e '
+  ROUTING_MODE="full" EXIT_TAG="direct"
+  build_xray_config "" | jq -e '
     (.inbounds | length) == 2
     and .inbounds[0].listen == "127.0.0.1"
     and .inbounds[0].streamSettings.network == "ws"
@@ -635,8 +668,17 @@ if [[ "$SELF_TEST" == 1 ]]; then
     and .routing.rules[-1].outboundTag == "direct"
     and .geodata.cron == "0 4 * * *"
     and ([.outbounds[].tag] == ["direct", "blocked"])' >/dev/null
-  ROUTING_MODE="none"
-  build_xray_config | jq -e '(.routing.rules | length) == 1
+  _warp_tmp="$(mktemp)"
+  echo '{"privateKey":"priv","publicKey":"pub","address":["172.16.0.2","2606:4700:110::2"],"endpoint":"162.159.198.2"}' >"$_warp_tmp"
+  EXIT_TAG="warp-masque"
+  build_warp_outbound "$_warp_tmp" >"$_warp_tmp.out"
+  build_xray_config "$_warp_tmp.out" | jq -e '
+    ([.outbounds[].tag] | index("warp-masque") != null)
+    and .routing.rules[-2].outboundTag == "warp-masque"
+    and .routing.rules[-1].outboundTag == "warp-masque"' >/dev/null
+  rm -f "$_warp_tmp" "$_warp_tmp.out"
+  ROUTING_MODE="none" EXIT_TAG="direct"
+  build_xray_config "" | jq -e '(.routing.rules | length) == 1
     and (has("geodata") | not)' >/dev/null
   ROUTING_MODE="full"
   build_ws_link | grep 'type=ws&host=node.example.com&path=%2Fwstestpath%3Fed%3D2048' >/dev/null
@@ -652,13 +694,13 @@ if [[ "$SELF_TEST" == 1 ]]; then
   build_ws_link "$PREFERRED_HOST2" "-优选2" | grep 'www.shopify.com:443.*sni=node.example.com' >/dev/null
   build_clash_yaml | grep 'MATCH,🐟 漏网之鱼' >/dev/null
   NEED_XHTTP=0
-  build_xray_config | jq -e '(.inbounds | length) == 1
+  build_xray_config "" | jq -e '(.inbounds | length) == 1
     and .inbounds[0].tag == "ws-in"' >/dev/null
   if build_clash_yaml | grep 'argo-xhttp' >/dev/null; then
     die "self-test 失败：单 WS 时 Clash 不应有 xhttp"
   fi
   NEED_WS=0 NEED_XHTTP=1
-  build_xray_config | jq -e '(.inbounds | length) == 1
+  build_xray_config "" | jq -e '(.inbounds | length) == 1
     and .inbounds[0].tag == "xhttp-in"' >/dev/null
   NEED_WS=1
   SUB_MODE=on SUB_PORT=10003 SUB_PATH="subtestpath" CLASH_SUB_PATH="subtestpath-clash"
@@ -684,7 +726,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
     rm -f "$_sub_tmp"
   fi
   bash -n "$0"
-  log "self-test 通过：Xray 配置、路由、Geodata、直连出口、订阅链接、Clash 配置、订阅短链服务、语法均正常"
+  log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
 fi
 
@@ -998,7 +1040,7 @@ ui_title "搭建计划"
 cat <<EOF
   ${C_BOLD}节点${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时域名（trycloudflare，装完生成）:443" || echo "$DOMAIN:443")（经 Cloudflare Tunnel，本地只监听 127.0.0.1）
   ${C_BOLD}协议${C_RESET}    $NODE_DESC
-  ${C_BOLD}出口${C_RESET}    VPS 直连
+  ${C_BOLD}出口${C_RESET}    warp-masque（固定开启，注册失败回退直连）
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
   ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ "$CF_AUTO" == 1 ]] && echo "固定隧道全自动：建 Tunnel ${TUNNEL_NAME:-} + 路径路由 + CNAME + 注册 cloudflared（$CF_PROTOCOL）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务，路由装完手动加" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装），路由装完手动加")))
@@ -1097,9 +1139,78 @@ done
 # ---------- 生成凭据 ----------
 CLIENT_UUID="$("$INSTALL_DIR/xray" uuid)"
 
+# ---------- WARP MASQUE 注册（固定开启，不询问；失败回退直连） ----------
+EXIT_TAG="direct"
+WARP_OUTBOUND_FILE=""
+WARP_FAIL=""
+register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
+  local base="https://api.cloudflareclient.com/v0a4471"
+  local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
+  host_name="$(hostname)"
+  # 注册先要一个 WireGuard 公钥占位（enroll MASQUE 密钥时会替换它）
+  openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
+  wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
+    | tail -c 32 | base64 -w0)"
+  [[ -n "$wg_pub" ]] || return 1
+  jq -n --arg key "$wg_pub" --arg name "$host_name" \
+    --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+    '{key:$key, tos:$tos, type:"PC", model:"argo-node", name:$name}' \
+    >"$TMPDIR_WORK/warp-reg-body.json"
+  curl -fsS --max-time 20 -X POST "$base/reg" \
+    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
+    -H "Content-Type: application/json" \
+    --data @"$TMPDIR_WORK/warp-reg-body.json" \
+    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
+  reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
+  reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
+  [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
+  # enroll ECDSA P-256 密钥
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+    -out "$TMPDIR_WORK/masque-key.pem" >/dev/null 2>&1 || return 1
+  local pub_der_b64
+  pub_der_b64="$(openssl pkey -in "$TMPDIR_WORK/masque-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)"
+  [[ -n "$pub_der_b64" ]] || return 1
+  jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
+    '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
+    >"$TMPDIR_WORK/warp-enroll-body.json"
+  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
+    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $reg_token" \
+    --data @"$TMPDIR_WORK/warp-enroll-body.json" \
+    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
+  jq -n \
+    --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
+    --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
+    ($r[0].config) as $c
+    | {privateKey: $priv,
+       publicKey: $c.peers[0].public_key,
+       address: ([$c.interface.addresses.v4, $c.interface.addresses.v6]
+                 | map(select(. != null and . != ""))),
+       endpoint: (($c.peers[0].endpoint.v4 // "162.159.198.2")
+                  | sub(":[0-9]+$"; ""))}' \
+    >"$TMPDIR_WORK/warp-reg.json" || return 1
+  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
+}
+if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && jq -e '.publicKey and (.address | length > 0)' "$CONFIG_DIR/warp-reg.json" >/dev/null 2>&1; then
+  cp -a "$CONFIG_DIR/warp-reg.json" "$TMPDIR_WORK/warp-reg.json"
+  log "复用已有 WARP 设备注册（出口保持不变）"
+  build_warp_outbound "$TMPDIR_WORK/warp-reg.json" >"$TMPDIR_WORK/warp-outbound.json"
+  WARP_OUTBOUND_FILE="$TMPDIR_WORK/warp-outbound.json"
+  EXIT_TAG="warp-masque"
+elif register_warp_masque; then
+  install -m 600 "$TMPDIR_WORK/warp-reg.json" "$CONFIG_DIR/warp-reg.json"
+  build_warp_outbound "$TMPDIR_WORK/warp-reg.json" >"$TMPDIR_WORK/warp-outbound.json"
+  WARP_OUTBOUND_FILE="$TMPDIR_WORK/warp-outbound.json"
+  EXIT_TAG="warp-masque"
+  log "warp-masque 出站已生成（endpoint $(jq -r '.settings.address' "$WARP_OUTBOUND_FILE")）"
+else
+  WARP_FAIL="WARP 注册失败，出口回退直连"
+  warn "$WARP_FAIL"
+fi
+
 # ---------- 写配置并校验 ----------
-rm -f "$CONFIG_DIR/warp-reg.json" # 清旧版残留
-build_xray_config >"$TMPDIR_WORK/config.json"
+build_xray_config "$WARP_OUTBOUND_FILE" >"$TMPDIR_WORK/config.json"
 if ! "$INSTALL_DIR/xray" run -test -config "$TMPDIR_WORK/config.json" \
      >"$TMPDIR_WORK/xray-test.log" 2>&1; then
   cat "$TMPDIR_WORK/xray-test.log" >&2
@@ -1448,7 +1559,7 @@ Xray 版本:  $XRAY_VERSION
 节点域名:   $DOMAIN:443（经 Cloudflare Tunnel，本地只监听 127.0.0.1）
 节点模式:   $NODE_MODE（$NODE_DESC）
 客户端 UUID: $CLIENT_UUID
-出口:       VPS 直连
+出口:       $EXIT_TAG${WARP_FAIL:+（$WARP_FAIL）}
 路由:       $ROUTING_MODE（完整 9 条，Geodata 每天 04:00 从 Loyalsoldier 自动更新）
 配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
@@ -1491,7 +1602,7 @@ fi)
 $([[ "$SUB_MODE" == on ]] && printf '  %sv2rayN 短链%s: %s\n  %sClash 短链%s:  %s\n' "$C_BOLD" "$C_RESET" "$SUB_V2RAYN_URL" "$C_BOLD" "$C_RESET" "$SUB_CLASH_URL" || printf '  %sv2rayN%s（复制导入）:\n%s\n' "$C_BOLD" "$C_RESET" "$(printf '%s\n' "$LINKS_BLOCK" | sed 's/^/  /')")
   ${C_BOLD}Clash/Mihomo${C_RESET}: 完整配置已写 $CLASH_FILE（含节点与分流规则）
   ${C_BOLD}汇总${C_RESET}: $SUMMARY
-  ${C_BOLD}出口${C_RESET}: VPS 直连
+  ${C_BOLD}出口${C_RESET}: $EXIT_TAG${WARP_FAIL:+（$WARP_FAIL）}
 EOF
 if [[ -t 1 ]] && command -v qrencode >/dev/null; then
   if [[ "$SUB_MODE" == on ]]; then
