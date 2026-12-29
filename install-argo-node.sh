@@ -803,6 +803,14 @@ do_uninstall() {
   rm -f /root/argo-node-summary.txt /root/argo-node-clash.yaml
   log "卸载完成（备份保留；面板 Tunnel 自己删）"
 }
+do_reboot() {
+  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  local ans=""
+  read -r -p "确认重启系统？输入 yes 重启: " ans || true
+  [[ "$ans" == yes ]] || { echo "已取消"; return; }
+  log "系统重启中…"
+  reboot
+}
 if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
   while true; do
     ui_title "VLESS+WS / VLESS+XHTTP（Argo，无面板）"
@@ -810,9 +818,10 @@ if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
     ui_opt 2 "安装 BBR" "" "" "$C_CYAN"
     ui_opt 3 "安装节点" "" "默认" "$C_GREEN"
     ui_opt 4 "卸载节点" "" "" "$C_RED"
+    ui_opt 5 "系统重启" "" "" "$C_YELLOW"
     ui_opt 0 "退出" "" "" "$C_YELLOW"
     ui_line
-    ui_ask "输入 1/2/3/4/0"
+    ui_ask "输入 1/2/3/4/5/0"
     printf ' %s[3]%s: ' "$C_GREEN" "$C_RESET"
     read -r _menu_ans || true
     case "${_menu_ans:-3}" in
@@ -820,8 +829,9 @@ if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
       2) do_bbr ;;
       3) break ;;
       4) do_uninstall ;;
+      5) do_reboot ;;
       0) exit 0 ;;
-      *) printf '  %s只能选 1/2/3/4/0，重新输入%s\n' "$C_RED" "$C_RESET" ;;
+      *) printf '  %s只能选 1/2/3/4/5/0，重新输入%s\n' "$C_RED" "$C_RESET" ;;
     esac
   done
 fi

@@ -22,7 +22,7 @@
 curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo-node.sh -o /tmp/install-argo-node.sh && sudo bash /tmp/install-argo-node.sh
 ```
 
-交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。
+交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。首菜单含系统更新 / 安装 BBR / 安装节点 / 卸载节点 / 系统重启（确认后 reboot）。
 
 临时隧道模式不用面板操作，装完直接用打印的 trycloudflare 域名链接/二维码。
 
