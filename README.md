@@ -26,7 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo
 
 - 节点域名 + WS 路径 -> `http://localhost:10001`
 - 节点域名 + XHTTP 路径 -> `http://localhost:10002`
-- 节点域名 + 订阅路径 -> `http://localhost:10003`
+- 节点域名 + v2rayN 订阅路径 -> `http://localhost:10003`
+- 节点域名 + Clash 订阅路径 -> `http://localhost:10003`
 
 域名不要加 Access（客户端过不了登录），靠随机路径 + UUID 保护。
 

@@ -45,7 +45,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.2.0"
+SCRIPT_VERSION="0.2.1"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -80,19 +80,12 @@ ui_opt() { # $1=编号 $2=标题 $3=说明 $4=徽标(可空) $5=编号颜色(默
   return 0
 }
 
-rand_alnum() { # $1=长度（不用 tr|head，避免 pipefail 下 SIGPIPE）
-  local chars="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" out="" i
-  for ((i=0; i<$1; i++)); do out+="${chars:RANDOM%62:1}"; done
+rand_alnum() { # $1=长度（/dev/urandom，路径当凭据用不能用 RANDOM）
+  local chars="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" out="" b
+  for b in $(od -An -N"$1" -tu1 /dev/urandom); do out+="${chars:b%62:1}"; done
   printf '%s' "$out"
 }
 rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
-
-INSTALL_DIR="/usr/local/xray-node"
-CONFIG_DIR="/etc/xray-node"
-CERT_DIR="$CONFIG_DIR/cert"
-SUMMARY="/root/xray-node-summary.txt"
-CLASH_FILE="/root/xray-node-clash.yaml"
-
 
 INSTALL_DIR="/usr/local/argo-node"
 CONFIG_DIR="/etc/argo-node"
@@ -161,9 +154,6 @@ build_warp_outbound() {
         }
       }' "$1"
 }
-
-# 完整 Xray 配置。$1=warp 出站文件（可空）；出口标签由 EXIT_TAG 决定，
-# 没有 warp 出站时 EXIT_TAG 必须是 direct，路由里不许出现 warp-masque。
 
 # 完整 Xray 配置。$1=warp 出站文件（可空）；入站只监听 127.0.0.1，
 # TLS 在 Cloudflare 边缘终结，本地是明文 HTTP（WS/XHTTP）。
@@ -236,6 +226,7 @@ build_xhttp_link() { # $1=优选地址 $2=名称后缀
 build_clash_yaml() {
   echo "proxies:"
   for _pref in "$PREFERRED_HOST" "$PREFERRED_HOST2"; do
+  [[ "$_pref" == "$PREFERRED_HOST2" && "$PREFERRED_HOST2" == "$PREFERRED_HOST" ]] && continue
   _sfx=""; [[ "$_pref" == "$PREFERRED_HOST2" ]] && _sfx="-优选2"
   if [[ "${NEED_WS:-1}" == 1 ]]; then
   cat <<EOF
@@ -503,7 +494,7 @@ YAML
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
-import os, socket, ssl
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ["SUB_PORT"])
@@ -542,22 +533,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-class DualStackServer(ThreadingHTTPServer):
-    address_family = socket.AF_INET6
-    def server_bind(self):
-        self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
-        super().server_bind()
-try:
-    server = DualStackServer(("::1", PORT), Handler)
-except OSError:
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-cert = os.environ.get("SUB_CERT", "")
-key = os.environ.get("SUB_KEY", "")
-if cert and key:
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(cert, key)
-    server.socket = ctx.wrap_socket(server.socket, server_side=True)
-server.serve_forever()
+# 只监听 127.0.0.1：经 Tunnel / 分流代理转发，TLS 在 CF 边缘终结
+ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
 PYEOF
 }
 
@@ -594,6 +571,7 @@ def relay(src, dst):
 
 def handle(client):
     try:
+        client.settimeout(30)
         buf = b""
         while b"\r\n\r\n" not in buf and len(buf) < 65536:
             chunk = client.recv(4096)
@@ -614,6 +592,8 @@ def handle(client):
             client.close()
             return
         upstream = socket.create_connection(("127.0.0.1", target), timeout=10)
+        upstream.settimeout(None)
+        client.settimeout(None)
         upstream.sendall(buf)
         threading.Thread(target=relay, args=(client, upstream), daemon=True).start()
         relay(upstream, client)
@@ -700,7 +680,6 @@ if [[ "$SELF_TEST" == 1 ]]; then
 fi
 
 # ---------- 收集输入 ----------
-# ---------- 收集输入 ----------
 prompt() { # $1=变量名 $2=提示 $3=默认值
   local var="$1" text="$2" def="${3:-}" val=""
   if [[ -n "${!var:-}" ]]; then return; fi
@@ -769,7 +748,7 @@ SYSCTL_EOF
 }
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
-  echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、cloudflared 服务、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
+  echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、cloudflared 服务及 /etc/cloudflared（含 token 配置）、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
   echo "保留：/root/argo-node-backup-* 备份；Cloudflare 面板里的 Tunnel 与路由要自己删"
   local ans=""
   read -r -p "输入 yes 确认删除: " ans || true
@@ -781,7 +760,8 @@ do_uninstall() {
   done
   systemctl daemon-reload
   rm -f /etc/sysctl.d/99-argo-node-bbr.conf
-  rm -rf /usr/local/argo-node /etc/argo-node
+  sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+  rm -rf /usr/local/argo-node /etc/argo-node /etc/cloudflared
   rm -f /root/argo-node-summary.txt /root/argo-node-clash.yaml
   log "卸载完成（备份保留；面板 Tunnel 自己删）"
 }
@@ -826,6 +806,10 @@ prompt_yn CF_PROTOCOL "cloudflared 协议" "quic（默认）" "http2" "quic" "ht
 case "$CF_PROTOCOL" in quic|http2) ;; *) die "CF_PROTOCOL 只能是 quic/http2" ;; esac
 prompt PREFERRED_HOST "优选地址（server，SNI/Host 仍为隧道域名）" "cloudflare.182682.xyz"
 prompt PREFERRED_HOST2 "备用优选地址" "www.shopify.com"
+for _pref in "$PREFERRED_HOST" "$PREFERRED_HOST2"; do
+  [[ "$_pref" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && "$_pref" != *".."* ]] \
+    || die "优选地址格式不对: $_pref（填域名或 IP，不要带端口/协议）"
+done
 
 if [[ -z "${NODE_MODE:-}" && -t 0 ]]; then
   ui_title "请选择节点模式"
@@ -931,6 +915,11 @@ if [[ "$TUNNEL_MODE" == quick ]]; then
   fi
 fi
 XRAY_VERSION="${XRAY_VERSION:-latest}"
+for _pv in WS_PORT XHTTP_PORT SUB_PORT DISPATCH_PORT; do
+  [[ -n "${!_pv:-}" ]] || continue
+  [[ "${!_pv}" =~ ^[0-9]+$ ]] && (( ${!_pv} >= 1024 && ${!_pv} <= 65535 )) \
+    || die "$_pv 不合法（1024-65535）: ${!_pv}"
+done
 
 case "$WARP_MODE" in
   warp-masque|masque) WARP_MODE="warp-masque" ;;
@@ -999,6 +988,12 @@ if [[ "$EXISTING" == 1 ]]; then
   log "检测到已有 argo-node 安装：默认全新重装（旧配置先备份，全部凭据重新生成）"
 fi
 
+# 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留
+if [[ "$TUNNEL_MODE" == fixed ]]; then
+  systemctl disable --now argo-quick-tunnel argo-dispatch >/dev/null 2>&1 || true
+else
+  systemctl disable --now cloudflared >/dev/null 2>&1 || true
+fi
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
@@ -1244,12 +1239,13 @@ WantedBy=multi-user.target
 QUICK_SVC_EOF
   systemctl daemon-reload
   systemctl enable argo-quick-tunnel >/dev/null
+  _quick_since="$(date '+%Y-%m-%d %H:%M:%S')"
   systemctl restart argo-quick-tunnel
   log "临时隧道启动中，等 trycloudflare 域名（最多 60 秒）"
   DOMAIN=""
   for _i in $(seq 1 30); do
     sleep 2
-    DOMAIN="$(journalctl -u argo-quick-tunnel --since "-2 min" --no-pager 2>/dev/null \
+    DOMAIN="$(journalctl -u argo-quick-tunnel --since "$_quick_since" --no-pager 2>/dev/null \
       | grep -oE '[a-z0-9-]+\.trycloudflare\.com' | tail -1 || true)"
     [[ -n "$DOMAIN" ]] && break
   done
@@ -1262,16 +1258,26 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   install_cloudflared
   log "注册 cloudflared 服务（token 不打印）"
   cloudflared service uninstall >/dev/null 2>&1 || true
-  cloudflared service install --protocol "$CF_PROTOCOL" "$TUNNEL_TOKEN" >/dev/null 2>&1 \
-    || die "cloudflared 服务注册失败，检查 Tunnel token"
+  if ! cloudflared service install --protocol "$CF_PROTOCOL" "$TUNNEL_TOKEN" \
+       >"$TMPDIR_WORK/cf-install.log" 2>&1; then
+    sed "s|$TUNNEL_TOKEN|***|g" "$TMPDIR_WORK/cf-install.log" >&2
+    die "cloudflared 服务注册失败，检查 Tunnel token（上方为报错，token 已打码）"
+  fi
   systemctl enable cloudflared >/dev/null 2>&1 || true
+  _cf_since="$(date '+%Y-%m-%d %H:%M:%S')"
   systemctl restart cloudflared
-  sleep 2
-  if systemctl is-active --quiet cloudflared; then
-    log "cloudflared 已启动"
+  _cf_ok=0
+  for _i in $(seq 1 10); do
+    sleep 2
+    if journalctl -u cloudflared --since "$_cf_since" --no-pager 2>/dev/null \
+         | grep -qi "Registered tunnel connection"; then _cf_ok=1; break; fi
+    systemctl is-active --quiet cloudflared || break
+  done
+  if [[ "$_cf_ok" == 1 ]]; then
+    log "cloudflared 已启动并连上 Cloudflare"
   else
     journalctl -u cloudflared -n 20 --no-pager >&2 || true
-    warn "cloudflared 未正常启动，查上方日志（节点本地服务不受影响）"
+    warn "cloudflared 未确认连上（token/网络/协议问题），查上方日志；节点本地服务不受影响"
   fi
   TUNNEL_TOKEN=""
 else
@@ -1281,15 +1287,18 @@ fi
 # ---------- 汇总与订阅打印 ----------
 WS_LINK=""; XHTTP_LINK=""; LINKS_BLOCK=""
 for _pref in "$PREFERRED_HOST" "$PREFERRED_HOST2"; do
+  [[ "$_pref" == "$PREFERRED_HOST2" && "$PREFERRED_HOST2" == "$PREFERRED_HOST" ]] && continue
   _sfx=""; [[ "$_pref" == "$PREFERRED_HOST2" ]] && _sfx="-优选2"
   if [[ "$NEED_WS" == 1 ]]; then
     WS_LINK="$(build_ws_link "$_pref" "$_sfx")"
+    [[ -z "$_sfx" ]] && WS_LINK_QR="$WS_LINK"
     [[ -n "$LINKS_BLOCK" ]] && LINKS_BLOCK="$LINKS_BLOCK
 "
     LINKS_BLOCK="${LINKS_BLOCK}$WS_LINK"
   fi
   if [[ "$NEED_XHTTP" == 1 ]]; then
     XHTTP_LINK="$(build_xhttp_link "$_pref" "$_sfx")"
+    [[ -z "$_sfx" ]] && XHTTP_LINK_QR="$XHTTP_LINK"
     [[ -n "$LINKS_BLOCK" ]] && LINKS_BLOCK="$LINKS_BLOCK
 "
     LINKS_BLOCK="${LINKS_BLOCK}$XHTTP_LINK"
@@ -1313,8 +1322,6 @@ SUB_PATH=$SUB_PATH
 CLASH_SUB_PATH=$CLASH_SUB_PATH
 SUB_FILE=$CONFIG_DIR/sub.txt
 CLASH_SERVE_FILE=$CONFIG_DIR/clash.yaml
-SUB_CERT=
-SUB_KEY=
 EOF
   chmod 600 "$CONFIG_DIR/sub.env"
   cat >/etc/systemd/system/argo-node-sub.service <<EOF
@@ -1354,6 +1361,7 @@ Clash 短链:  $SUB_CLASH_URL
 else
   systemctl stop argo-node-sub >/dev/null 2>&1 || true
   systemctl disable argo-node-sub >/dev/null 2>&1 || true
+  rm -f "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env"
 fi
 
 # 装完自检：本地端口监听
@@ -1393,7 +1401,7 @@ Xray 版本:  $XRAY_VERSION
 配置文件:   $CONFIG_DIR/config.json
 Clash 配置: $CLASH_FILE
 ${SUB_SUMMARY}自检:       $SELF_CHECK
-服务:       systemctl status argo-node cloudflared
+服务:       systemctl status argo-node $([[ "$TUNNEL_MODE" == quick ]] && echo "argo-dispatch argo-quick-tunnel" || echo cloudflared)
 
 $(if [[ "$TUNNEL_MODE" == quick ]]; then
   echo "临时隧道：quick tunnel -> 分流端口 $DISPATCH_PORT，路径分流自动完成，不用在面板加路由。"
@@ -1431,8 +1439,8 @@ if [[ -t 1 ]] && command -v qrencode >/dev/null; then
     printf '  %sClash 短链二维码%s\n' "$C_BOLD" "$C_RESET"
     qrencode -t ANSIUTF8 "$SUB_CLASH_URL"
   else
-    [[ "$NEED_WS" == 1 ]] && { printf '  %sWS 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "$WS_LINK"; }
-    [[ "$NEED_XHTTP" == 1 ]] && { printf '  %sXHTTP 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "$XHTTP_LINK"; }
+    [[ "$NEED_WS" == 1 ]] && { printf '  %sWS 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "${WS_LINK_QR:-$WS_LINK}"; }
+    [[ "$NEED_XHTTP" == 1 ]] && { printf '  %sXHTTP 节点二维码%s\n' "$C_BOLD" "$C_RESET"; qrencode -t ANSIUTF8 "${XHTTP_LINK_QR:-$XHTTP_LINK}"; }
   fi
 fi
 ui_line
