@@ -18,6 +18,7 @@
 #   bash install-argo-node.sh --self-test     # 本地自检（需 jq）
 #
 # 环境变量：
+#   CF_PROTOCOL   cloudflared 协议 quic | http2，默认 quic
 #   TUNNEL_MODE   fixed | quick，默认 fixed（quick=临时隧道 trycloudflare，
 #                 不用域名/token，域名随机生成，服务重启会变）
 #   DOMAIN        节点域名（固定模式必填，Tunnel 公共主机名）
@@ -200,7 +201,7 @@ build_xray_config() {
                    decryption: "none"},
         streamSettings: {
           network: "xhttp", security: "none",
-          xhttpSettings: {path: $xhttpPath, host: "", mode: "auto"}
+          xhttpSettings: {path: $xhttpPath, host: "", mode: "auto", xPaddingBytes: "100-1000"}
         },
         sniffing: {enabled: true,
                    destOverride: ["http", "tls", "quic", "fakedns"],
@@ -227,7 +228,7 @@ build_ws_link() { # $1=优选地址 $2=名称后缀
     "$CLIENT_UUID" "${1:-$PREFERRED_HOST}" "$DOMAIN" "$DOMAIN" "$WS_PATH" "${2:-}"
 }
 build_xhttp_link() { # $1=优选地址 $2=名称后缀
-  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=xhttp&host=%s&path=%%2F%s&mode=auto#argo-xhttp%s' \
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&type=xhttp&host=%s&path=%%2F%s&mode=auto&extra=%%7B%%22xPaddingBytes%%22%%3A%%22100-1000%%22%%7D#argo-xhttp%s' \
     "$CLIENT_UUID" "${1:-$PREFERRED_HOST}" "$DOMAIN" "$DOMAIN" "$XHTTP_PATH" "${2:-}"
 }
 
@@ -274,6 +275,7 @@ EOF
       path: /$XHTTP_PATH
       host: $DOMAIN
       mode: auto
+      x-padding-bytes: "100-1000"
 EOF
   fi
   done
@@ -644,6 +646,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
     and .inbounds[1].listen == "127.0.0.1"
     and .inbounds[1].streamSettings.network == "xhttp"
     and .inbounds[1].streamSettings.xhttpSettings.mode == "auto"
+    and .inbounds[1].streamSettings.xhttpSettings.xPaddingBytes == "100-1000"
     and (.routing.rules | length) == 9
     and .routing.rules[-1].outboundTag == "direct"
     and .geodata.cron == "0 4 * * *"
@@ -662,9 +665,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   ROUTING_MODE="full"
   build_ws_link | grep 'type=ws&host=node.example.com&path=%2Fwstestpath' >/dev/null
   build_ws_link | grep 'alpn=http%2F1.1' >/dev/null
-  build_xhttp_link | grep 'type=xhttp&host=node.example.com&path=%2Fxhttptestpath&mode=auto' >/dev/null
+  build_xhttp_link | grep 'type=xhttp&host=node.example.com&path=%2Fxhttptestpath&mode=auto&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D' >/dev/null
   build_clash_yaml | grep 'name: "argo-ws"' >/dev/null
   build_clash_yaml | grep 'name: "argo-xhttp"' >/dev/null
+  build_clash_yaml | grep 'x-padding-bytes: "100-1000"' >/dev/null
   build_clash_yaml | grep 'argo-ws-优选2' >/dev/null
   build_ws_link "$PREFERRED_HOST2" "-优选2" | grep 'www.shopify.com:443.*sni=node.example.com' >/dev/null
   build_clash_yaml | grep 'MATCH,🐟 漏网之鱼' >/dev/null
@@ -814,6 +818,8 @@ else
   TUNNEL_TOKEN=""
   log "临时隧道：不用域名和 token，装完生成 trycloudflare 随机域名（服务重启会变）"
 fi
+prompt_yn CF_PROTOCOL "cloudflared 协议" "quic（默认）" "http2" "quic" "http2"
+case "$CF_PROTOCOL" in quic|http2) ;; *) die "CF_PROTOCOL 只能是 quic/http2" ;; esac
 prompt PREFERRED_HOST "优选地址（server，SNI/Host 仍为隧道域名）" "cloudflare.182682.xyz"
 prompt PREFERRED_HOST2 "备用优选地址" "www.shopify.com"
 
@@ -958,7 +964,7 @@ cat <<EOF
   ${C_BOLD}出口${C_RESET}    $([[ "$WARP_MODE" == warp-masque ]] && echo "warp-masque（注册 WARP 设备，兜底/STUN 走 WARP）" || echo "VPS 直连")
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
-  ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel -> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装）"))
+  ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装）"))
   ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链本地 $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（经 Tunnel 路由）" || echo "不开启短链，只打印链接 + Clash 配置文件")
 EOF
 ui_line
@@ -1225,7 +1231,7 @@ After=network.target argo-dispatch.service
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --url http://localhost:$DISPATCH_PORT
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --protocol $CF_PROTOCOL --url http://localhost:$DISPATCH_PORT
 Restart=on-failure
 RestartSec=5
 
@@ -1252,7 +1258,7 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   install_cloudflared
   log "注册 cloudflared 服务（token 不打印）"
   cloudflared service uninstall >/dev/null 2>&1 || true
-  cloudflared service install "$TUNNEL_TOKEN" >/dev/null 2>&1 \
+  cloudflared service install --protocol "$CF_PROTOCOL" "$TUNNEL_TOKEN" >/dev/null 2>&1 \
     || die "cloudflared 服务注册失败，检查 Tunnel token"
   systemctl enable cloudflared >/dev/null 2>&1 || true
   systemctl restart cloudflared
