@@ -2,7 +2,7 @@
 
 纯 Xray 内核、无面板的 Argo（Cloudflare Tunnel）节点一键脚本。
 
-- XHTTP padding `xPaddingBytes: 100-1000`，BBR 固定开启，cloudflared 协议可选 quic（默认）/ http2
+- WS 早期数据 `ed=2048`（maxEarlyData 2048）；XHTTP padding `xPaddingBytes: 100-1000`，BBR 固定开启，cloudflared 协议可选 quic（默认）/ http2
 - 优选地址：server 默认 cloudflare.182682.xyz:443（可改），备用 www.shopify.com:443 生成第二组节点（-优选2），SNI/Host 仍为隧道域名
 - 节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1 本地端口，经 Cloudflare Tunnel 暴露，客户端连域名 443 + TLS
 - 不需要证书、不需要 REALITY/Hy2，节点端口不对外开放，不用放行安全组

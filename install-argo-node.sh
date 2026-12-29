@@ -189,7 +189,7 @@ build_xray_config() {
                    decryption: "none"},
         streamSettings: {
           network: "ws", security: "none",
-          wsSettings: {path: $wsPath}
+          wsSettings: {path: $wsPath, maxEarlyData: 2048}
         },
         sniffing: {enabled: true,
                    destOverride: ["http", "tls", "quic", "fakedns"],
@@ -224,7 +224,7 @@ build_xray_config() {
 
 # 优选地址：server 用优选域名，SNI/Host 仍为隧道域名
 build_ws_link() { # $1=优选地址 $2=名称后缀
-  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&alpn=http%%2F1.1&type=ws&host=%s&path=%%2F%s#argo-ws%s' \
+  printf 'vless://%s@%s:443?encryption=none&security=tls&sni=%s&fp=chrome&alpn=http%%2F1.1&type=ws&host=%s&path=%%2F%s%%3Fed%%3D2048#argo-ws%s' \
     "$CLIENT_UUID" "${1:-$PREFERRED_HOST}" "$DOMAIN" "$DOMAIN" "$WS_PATH" "${2:-}"
 }
 build_xhttp_link() { # $1=优选地址 $2=名称后缀
@@ -253,7 +253,8 @@ build_clash_yaml() {
     alpn:
       - http/1.1
     ws-opts:
-      path: /$WS_PATH
+      path: /$WS_PATH?ed=2048
+      max-early-data: 2048
       headers:
         Host: $DOMAIN
 EOF
@@ -643,6 +644,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
     and .inbounds[0].listen == "127.0.0.1"
     and .inbounds[0].streamSettings.network == "ws"
     and .inbounds[0].streamSettings.wsSettings.path == "/wstestpath"
+    and .inbounds[0].streamSettings.wsSettings.maxEarlyData == 2048
     and .inbounds[1].listen == "127.0.0.1"
     and .inbounds[1].streamSettings.network == "xhttp"
     and .inbounds[1].streamSettings.xhttpSettings.mode == "auto"
@@ -663,12 +665,14 @@ if [[ "$SELF_TEST" == 1 ]]; then
   build_xray_config "" | jq -e '(.routing.rules | length) == 1
     and (has("geodata") | not)' >/dev/null
   ROUTING_MODE="full"
-  build_ws_link | grep 'type=ws&host=node.example.com&path=%2Fwstestpath' >/dev/null
+  build_ws_link | grep 'type=ws&host=node.example.com&path=%2Fwstestpath%3Fed%3D2048' >/dev/null
   build_ws_link | grep 'alpn=http%2F1.1' >/dev/null
   build_xhttp_link | grep 'type=xhttp&host=node.example.com&path=%2Fxhttptestpath&mode=auto&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D' >/dev/null
   build_clash_yaml | grep 'name: "argo-ws"' >/dev/null
   build_clash_yaml | grep 'name: "argo-xhttp"' >/dev/null
   build_clash_yaml | grep 'x-padding-bytes: "100-1000"' >/dev/null
+  build_clash_yaml | grep 'path: /wstestpath?ed=2048' >/dev/null
+  build_clash_yaml | grep 'max-early-data: 2048' >/dev/null
   build_clash_yaml | grep 'argo-ws-优选2' >/dev/null
   build_ws_link "$PREFERRED_HOST2" "-优选2" | grep 'www.shopify.com:443.*sni=node.example.com' >/dev/null
   build_clash_yaml | grep 'MATCH,🐟 漏网之鱼' >/dev/null
