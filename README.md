@@ -1,1 +1,40 @@
 # ArgoX-nd
+
+纯 Xray 内核、无面板的 Argo（Cloudflare Tunnel）节点一键脚本。
+
+- 优选地址：server 默认 cloudflare.182682.xyz:443（可改），备用 www.shopify.com:443 生成第二组节点（-优选2），SNI/Host 仍为隧道域名
+- 节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1 本地端口，经 Cloudflare Tunnel 暴露，客户端连域名 443 + TLS
+- 不需要证书、不需要 REALITY/Hy2，节点端口不对外开放，不用放行安全组
+- 出口默认 warp-masque（脚本直连 Cloudflare 注册 WARP 设备），完整 9 条路由，Geodata 每天 04:00 自动更新
+- 内置订阅短链服务：本地端口 + 自定义路径，v2rayN / Clash 两条，同样经 Tunnel 路由暴露，装完打印二维码
+- 隧道两种模式：固定隧道（自有域名 + Tunnel token，隐藏输入，自动安装 cloudflared 注册服务；不填 token 则跳过）/ 临时隧道（trycloudflare quick tunnel，不用域名和 token，随机域名，本地路径分流代理转发 WS/XHTTP/订阅；服务重启域名会变，链接作废需重跑）
+
+## 使用
+
+先在 Cloudflare Zero Trust 面板建好 Tunnel，拿到 token。然后：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo-node.sh -o /tmp/install-argo-node.sh && sudo bash /tmp/install-argo-node.sh
+```
+
+交互输入，每项回车用默认值。重跑默认全新安装，凭据重新生成，旧链接作废。
+
+临时隧道模式不用面板操作，装完直接用打印的 trycloudflare 域名链接/二维码。
+
+固定隧道模式装完按脚本打印的清单，在面板给 Tunnel 逐条加公共主机名路由（同一域名，靠路径分流）：
+
+- 节点域名 + WS 路径 -> `http://localhost:10001`
+- 节点域名 + XHTTP 路径 -> `http://localhost:10002`
+- 节点域名 + 订阅路径 -> `http://localhost:10003`
+
+域名不要加 Access（客户端过不了登录），靠随机路径 + UUID 保护。
+
+汇总写 `/root/argo-node-summary.txt`，Clash 配置写 `/root/argo-node-clash.yaml`。
+
+## 卸载
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
+```
+
+列清单确认后删除服务和配置，保留备份目录；面板里的 Tunnel 与路由自己删。
