@@ -8,11 +8,15 @@
 - 不需要证书、不需要 REALITY/Hy2，节点端口不对外开放，不用放行安全组
 - 出口默认 warp-masque（脚本直连 Cloudflare 注册 WARP 设备），完整 9 条路由，Geodata 每天 04:00 自动更新
 - 内置订阅短链服务：本地端口 + 自定义路径，v2rayN / Clash 两条，同样经 Tunnel 路由暴露，装完打印二维码
-- 隧道两种模式：固定隧道（自有域名 + Tunnel token，隐藏输入，自动安装 cloudflared 注册服务；不填 token 则跳过）/ 临时隧道（trycloudflare quick tunnel，不用域名和 token，随机域名，本地路径分流代理转发 WS/XHTTP/订阅；服务重启域名会变，链接作废需重跑）
+- 隧道两种模式：固定隧道（自有域名；给 CF API token 全自动建 Tunnel + 路径路由 + CNAME + 注册 cloudflared，不给则手动建 Tunnel 填 Tunnel token）/ 临时隧道（trycloudflare quick tunnel，不用域名和 token，随机域名，本地路径分流代理转发 WS/XHTTP/订阅；服务重启域名会变，链接作废需重跑）
 
 ## 使用
 
-先在 Cloudflare Zero Trust 面板建好 Tunnel，拿到 token。然后：
+固定隧道全自动：先在 Cloudflare 建 API token（权限 Zone Read + DNS Edit + Tunnel Edit），脚本询问时填入（隐藏输入，不记录不打印），Zone/Account ID 自动推导，Tunnel 名默认 `ArgoX-nd-<节点域名>`。任一步失败回退手动清单。
+
+手动模式：先在 Cloudflare Zero Trust 面板建好 Tunnel，拿到 token，API token 处回车跳过再填 Tunnel token。
+
+然后：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo-node.sh -o /tmp/install-argo-node.sh && sudo bash /tmp/install-argo-node.sh
@@ -22,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo
 
 临时隧道模式不用面板操作，装完直接用打印的 trycloudflare 域名链接/二维码。
 
-固定隧道模式装完按脚本打印的清单，在面板给 Tunnel 逐条加公共主机名路由（同一域名，靠路径分流）：
+固定隧道全自动成功则路由与 CNAME 已写入，无需面板操作。手动模式（或全自动失败回退）装完按脚本打印的清单，在面板给 Tunnel 逐条加公共主机名路由（同一域名，靠路径分流），并给节点域名加橙云 CNAME 指向 `<Tunnel ID>.cfargotunnel.com`：
 
 - 节点域名 + WS 路径 -> `http://localhost:10001`
 - 节点域名 + XHTTP 路径 -> `http://localhost:10002`

@@ -23,7 +23,11 @@
 #                 不用域名/token，域名随机生成，服务重启会变）
 #   DOMAIN        节点域名（固定模式必填，Tunnel 公共主机名）
 #   DISPATCH_PORT 临时模式路径分流端口，默认 10000（只监听 127.0.0.1）
-#   TUNNEL_TOKEN  Cloudflare Tunnel token（隐藏输入；不填则跳过 cloudflared
+#   CF_API_TOKEN  固定模式全自动（隐藏输入，不记录不打印；权限 Zone Read
+#                 + DNS Edit + Tunnel Edit；回车跳过则手动建 Tunnel）
+#   CF_ACCOUNT_ID / CF_ZONE_ID  可选，不填由 token 查域名自动推导
+#   TUNNEL_NAME   全自动建的 Tunnel 名，默认 ArgoX-nd-<节点域名>
+#   TUNNEL_TOKEN  手动模式的 Tunnel token（隐藏输入；不填则跳过 cloudflared
 #                 注册，自己装好后脚本打印的路由照样能用）
 #   NODE_MODE     both | ws | xhttp，默认 both（菜单可选单节点）
 #   WS_PORT       WS 本地端口，默认 10001（只监听 127.0.0.1）
@@ -40,19 +44,19 @@
 #   CLASH_SUB_PATH Clash 短链路径（自定义 / 回车默认 <SUB_PATH>-clash）
 #   ASSUME_YES    1 = 跳过确认
 #
-# 仍需手动：在 Cloudflare 面板给 Tunnel 加公共主机名路由
-# （脚本装完会打印要填的域名、路径和 http://localhost:本地端口）。
+# 固定模式给了 CF API token 就全自动（建 Tunnel + 路径路由 + CNAME +
+# 注册 cloudflared）；任一步失败回退手动，装完打印路由清单照着填。
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.2.1"
+SCRIPT_VERSION="0.3.0"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
-    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
 done
@@ -491,6 +495,26 @@ YAML
 }
 
 # 订阅短链服务（python3 标准库，只认两条精确路径，其余 404，不记访问日志）
+# ---------- Tunnel ingress（固定模式全自动，同域名靠路径分流） ----------
+# path 是正则：WS/订阅精确匹配，XHTTP 允许子路径（mode auto 会带会话路径）。
+build_ingress_json() {
+  local sub_on=0; [[ "${SUB_MODE:-off}" == on ]] && sub_on=1
+  jq -n --arg host "$DOMAIN" \
+    --argjson need_ws "$NEED_WS" --arg ws_path "^/${WS_PATH}\$" \
+    --arg ws_svc "http://localhost:$WS_PORT" \
+    --argjson need_xhttp "$NEED_XHTTP" --arg xh_path "^/${XHTTP_PATH}(/.*)?\$" \
+    --arg xh_svc "http://localhost:$XHTTP_PORT" \
+    --argjson sub_on "$sub_on" --arg sub_path "^/${SUB_PATH:-}\$" \
+    --arg clash_path "^/${CLASH_SUB_PATH:-}\$" \
+    --arg sub_svc "http://localhost:${SUB_PORT:-10003}" \
+    '{config:{ingress:(
+       (if $need_ws == 1 then [{hostname:$host, path:$ws_path, service:$ws_svc}] else [] end)
+       + (if $need_xhttp == 1 then [{hostname:$host, path:$xh_path, service:$xh_svc}] else [] end)
+       + (if $sub_on == 1 then [{hostname:$host, path:$clash_path, service:$sub_svc},
+                                 {hostname:$host, path:$sub_path, service:$sub_svc}] else [] end)
+       + [{service:"http_status:404"}])}}'
+}
+
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
@@ -666,6 +690,20 @@ if [[ "$SELF_TEST" == 1 ]]; then
   build_xray_config "" | jq -e '(.inbounds | length) == 1
     and .inbounds[0].tag == "xhttp-in"' >/dev/null
   NEED_WS=1
+  SUB_MODE=on SUB_PORT=10003 SUB_PATH="subtestpath" CLASH_SUB_PATH="subtestpath-clash"
+  build_ingress_json | jq -e '
+    (.config.ingress | length) == 5
+    and .config.ingress[0].hostname == "node.example.com"
+    and .config.ingress[0].path == "^/wstestpath$"
+    and .config.ingress[0].service == "http://localhost:10001"
+    and .config.ingress[1].path == "^/xhttptestpath(/.*)?$"
+    and .config.ingress[1].service == "http://localhost:10002"
+    and .config.ingress[2].path == "^/subtestpath-clash$"
+    and .config.ingress[3].path == "^/subtestpath$"
+    and .config.ingress[3].service == "http://localhost:10003"
+    and .config.ingress[4].service == "http_status:404"' >/dev/null
+  SUB_MODE=off
+  build_ingress_json | jq -e '(.config.ingress | length) == 3' >/dev/null
   if command -v python3 >/dev/null; then
     _sub_tmp="$(mktemp)"
     build_sub_server_py >"$_sub_tmp"
@@ -791,15 +829,54 @@ fi
 ui_title "Argo 节点搭建（无面板，WS + XHTTP）"
 prompt_yn TUNNEL_MODE "隧道模式" "固定隧道（自有域名 + token）" "临时隧道（trycloudflare 随机域名）" "fixed" "quick"
 case "$TUNNEL_MODE" in fixed|quick) ;; *) die "TUNNEL_MODE 只能是 fixed/quick" ;; esac
+CF_AUTO=0; CF_AUTO_OK=0
 if [[ "$TUNNEL_MODE" == fixed ]]; then
   prompt DOMAIN "节点域名（如 node.example.com）" ""
   DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN%/}"
   [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$DOMAIN" != *".."* ]] \
     || die "域名格式不对: $DOMAIN（填 Tunnel 公共主机名，如 node.example.com）"
-  prompt_secret TUNNEL_TOKEN "Cloudflare Tunnel token"
+  prompt_secret CF_API_TOKEN "Cloudflare API token（Zone Read + DNS Edit + Tunnel Edit，全自动建 Tunnel/路由/DNS）"
+  if [[ -n "${CF_API_TOKEN:-}" ]]; then
+    if [[ "$DRY_RUN" == 1 ]]; then
+      CF_AUTO=1
+    else
+      # Zone ID 与 Account ID 由 token 查域名自动推导，不交互询问
+      if [[ -z "${CF_ZONE_ID:-}" || -z "${CF_ACCOUNT_ID:-}" ]]; then
+        _zone_name="$DOMAIN"; _zone_resp=""
+        while [[ "$_zone_name" == *.* ]]; do
+          _zone_resp="$(printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" \
+            | curl -fsS --max-time 15 -K - \
+              "https://api.cloudflare.com/client/v4/zones?name=$_zone_name" 2>/dev/null || true)"
+          grep -q '"id"' <<<"$_zone_resp" && break
+          _zone_name="${_zone_name#*.}"
+        done
+        if [[ -z "${CF_ZONE_ID:-}" ]]; then
+          CF_ZONE_ID="$(grep -o '"id"[[:space:]]*:[[:space:]]*"[a-f0-9]*"' <<<"$_zone_resp" \
+            | head -1 | cut -d'"' -f4 || true)"
+        fi
+        if [[ -z "${CF_ACCOUNT_ID:-}" ]]; then
+          CF_ACCOUNT_ID="$(grep -o '"account"[[:space:]]*:[[:space:]]*{[^}]*}' <<<"$_zone_resp" \
+            | grep -o '"id"[[:space:]]*:[[:space:]]*"[a-f0-9]*"' | head -1 | cut -d'"' -f4 || true)"
+        fi
+      fi
+      if [[ -n "${CF_ZONE_ID:-}" && -n "${CF_ACCOUNT_ID:-}" ]]; then
+        CF_AUTO=1
+        log "Zone/Account ID 自动查询成功，固定隧道全自动"
+      else
+        warn "查不到 Zone/Account ID（token 权限或域名不在此账号），回退手动模式"
+        CF_API_TOKEN=""
+      fi
+    fi
+    if [[ "$CF_AUTO" == 1 ]]; then
+      prompt TUNNEL_NAME "Tunnel 名称" "ArgoX-nd-$DOMAIN"
+      [[ "$TUNNEL_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "Tunnel 名称只能是字母、数字、.、-、_"
+    fi
+  fi
+  [[ "$CF_AUTO" == 1 ]] || prompt_secret TUNNEL_TOKEN "Cloudflare Tunnel token（手动模式）"
 else
   DOMAIN=""
   TUNNEL_TOKEN=""
+  CF_API_TOKEN=""
   log "临时隧道：不用域名和 token，装完生成 trycloudflare 随机域名（服务重启会变）"
 fi
 prompt_yn CF_PROTOCOL "cloudflared 协议" "quic（默认）" "http2" "quic" "http2"
@@ -957,7 +1034,7 @@ cat <<EOF
   ${C_BOLD}出口${C_RESET}    $([[ "$WARP_MODE" == warp-masque ]] && echo "warp-masque（注册 WARP 设备，兜底/STUN 走 WARP）" || echo "VPS 直连")
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
-  ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装）"))
+  ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ "$CF_AUTO" == 1 ]] && echo "固定隧道全自动：建 Tunnel ${TUNNEL_NAME:-} + 路径路由 + CNAME + 注册 cloudflared（$CF_PROTOCOL）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务，路由装完手动加" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装），路由装完手动加")))
   ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链本地 $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（经 Tunnel 路由）" || echo "不开启短链，只打印链接 + Clash 配置文件")
 EOF
 ui_line
@@ -1185,6 +1262,74 @@ install_cloudflared() {
     || apt-get install -y -f >/dev/null \
     || die "cloudflared 安装失败"
 }
+# ---------- 固定隧道全自动（CF API 建 Tunnel + 路径路由 + CNAME） ----------
+# 任一步失败只警告并回退手动清单，不中断安装；token 用完即清。
+if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
+  cf_api() { # $1=方法 $2=路径 $3=JSON 文件（可空）
+    local method="$1" path="$2" data="${3:-}"
+    local cfg="$TMPDIR_WORK/cf-curl.cfg"
+    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' \
+      "$CF_API_TOKEN" >"$cfg"; chmod 600 "$cfg"
+    if [[ -n "$data" ]]; then
+      curl -fsS --max-time 30 -K "$cfg" -X "$method" --data @"$data" \
+        "https://api.cloudflare.com/client/v4$path"
+    else
+      curl -fsS --max-time 30 -K "$cfg" -X "$method" \
+        "https://api.cloudflare.com/client/v4$path"
+    fi
+  }
+  log "Cloudflare 全自动：Tunnel $TUNNEL_NAME + 路径路由 + CNAME"
+  TUNNEL_ID="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$TUNNEL_NAME" 2>/dev/null \
+    | jq -r '[.result[]? | select(.deleted_at == null)][0].id // empty' 2>/dev/null || true)"
+  if [[ -z "$TUNNEL_ID" ]]; then
+    jq -n --arg name "$TUNNEL_NAME" '{name:$name, config_src:"cloudflare"}' \
+      >"$TMPDIR_WORK/tunnel.json"
+    TUNNEL_ID="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null \
+      | jq -r '.result.id // empty' 2>/dev/null || true)"
+  fi
+  if [[ -z "$TUNNEL_ID" ]]; then
+    warn "Tunnel 创建/查找失败（token 缺 Cloudflare Tunnel Edit 权限？），回退手动清单"
+  else
+    log "Tunnel 已就绪: $TUNNEL_NAME"
+    if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
+      TUNNEL_TOKEN="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token" 2>/dev/null \
+        | jq -r '.result // empty' 2>/dev/null || true)"
+      [[ -n "$TUNNEL_TOKEN" ]] || warn "取 Tunnel token 失败，cloudflared 需手动注册"
+    fi
+    _routes_ok=0; _dns_ok=0
+    build_ingress_json >"$TMPDIR_WORK/ingress.json"
+    if cf_api PUT "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
+         "$TMPDIR_WORK/ingress.json" 2>/dev/null | jq -e '.success' >/dev/null 2>&1; then
+      _routes_ok=1
+      log "Tunnel 路由已写（$DOMAIN 靠路径分流到本地端口）"
+    else
+      warn "Tunnel 路由写入失败，稍后在面板手动加公共主机名"
+    fi
+    _eid="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null \
+      | jq -r '.result[0].id // empty' 2>/dev/null || true)"
+    jq -n --arg name "$DOMAIN" --arg target "$TUNNEL_ID.cfargotunnel.com" \
+      '{type:"CNAME",name:$name,content:$target,ttl:1,proxied:true}' \
+      >"$TMPDIR_WORK/cname.json"
+    if [[ -n "$_eid" ]]; then
+      cf_api PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$TMPDIR_WORK/cname.json" \
+        2>/dev/null | jq -e '.success' >/dev/null 2>&1 && _dns_ok=1
+    else
+      cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$TMPDIR_WORK/cname.json" \
+        2>/dev/null | jq -e '.success' >/dev/null 2>&1 && _dns_ok=1
+    fi
+    if [[ "$_dns_ok" == 1 ]]; then
+      log "CNAME 已写：$DOMAIN -> $TUNNEL_ID.cfargotunnel.com（橙云）"
+    else
+      warn "CNAME 写入失败，稍后在面板手动加 DNS 记录"
+    fi
+    if [[ "$_routes_ok" == 1 && "$_dns_ok" == 1 ]]; then
+      CF_AUTO_OK=1
+    else
+      warn "全自动未完全成功，按装完打印的清单手动补齐"
+    fi
+  fi
+  CF_API_TOKEN=""
+fi
 if [[ "$TUNNEL_MODE" == quick ]]; then
   _routes=""
   [[ "$NEED_WS" == 1 ]] && _routes="$_routes$WS_PATH=$WS_PORT,"
@@ -1281,7 +1426,11 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   fi
   TUNNEL_TOKEN=""
 else
-  warn "没给 Tunnel token，跳过 cloudflared 安装注册；自己装好后按下面路由填"
+  if [[ "$CF_AUTO_OK" == 1 ]]; then
+    warn "路由与 CNAME 已自动写入，但没拿到 Tunnel token，cloudflared 需自己注册（面板 Tunnel -> Install connector）"
+  else
+    warn "没给 Tunnel token，跳过 cloudflared 安装注册；自己装好后按下面路由填"
+  fi
 fi
 
 # ---------- 汇总与订阅打印 ----------
@@ -1407,7 +1556,11 @@ $(if [[ "$TUNNEL_MODE" == quick ]]; then
   echo "临时隧道：quick tunnel -> 分流端口 $DISPATCH_PORT，路径分流自动完成，不用在面板加路由。"
   echo "注意：argo-quick-tunnel 服务重启后域名会变，本汇总与链接随即作废，重跑脚本重新生成。"
 else
-  echo "Cloudflare 面板 Tunnel 公共主机名路由（逐条添加）："
+  if [[ "$CF_AUTO_OK" == 1 ]]; then
+    echo "Cloudflare Tunnel 已全自动建好（${TUNNEL_NAME:-}）：路径路由与 CNAME 已写入，无需面板操作。路由清单："
+  else
+    echo "Cloudflare 面板 Tunnel 公共主机名路由（逐条添加）："
+  fi
   printf '%s' "$ROUTES_BLOCK"
 fi)
 v2rayN 订阅:
@@ -1417,12 +1570,17 @@ chmod 600 "$SUMMARY"
 
 if [[ "$TUNNEL_MODE" == quick ]]; then
   ui_title "完成：临时隧道已通（重启域名会变）"
+elif [[ "$CF_AUTO_OK" == 1 ]]; then
+  ui_title "完成：Tunnel 已全自动建好"
 else
   ui_title "完成：先在 Cloudflare 面板加 Tunnel 路由"
 fi
 cat <<EOF
 $(if [[ "$TUNNEL_MODE" == quick ]]; then
   echo "  ${C_BOLD}临时域名${C_RESET}: $DOMAIN（quick tunnel -> 分流端口 $DISPATCH_PORT，服务重启后域名会变，链接作废重跑脚本）"
+elif [[ "$CF_AUTO_OK" == 1 ]]; then
+  echo "  ${C_BOLD}Tunnel${C_RESET} ${TUNNEL_NAME:-} 已全自动建好，路径路由与 CNAME 已写入："
+  printf '%s' "$ROUTES_BLOCK"
 else
   echo "  ${C_BOLD}公共主机名路由${C_RESET}（Zero Trust -> Networks -> Tunnels -> 你的 Tunnel -> Public Hostname，逐条添加）："
   printf '%s' "$ROUTES_BLOCK"
