@@ -909,8 +909,8 @@ done
 
 if [[ -z "${NODE_MODE:-}" && -t 0 ]]; then
   ui_title "请选择节点模式"
-  ui_opt 1 "单一 VLESS+WebSocket" "经 Tunnel"
-  ui_opt 2 "单一 VLESS+XHTTP" "经 Tunnel"
+  ui_opt 1 "单一 VLESS+WebSocket"
+  ui_opt 2 "单一 VLESS+XHTTP"
   ui_opt 3 "全选（WS + XHTTP）" "" "默认" "$C_GREEN"
   ui_line
   while true; do
@@ -987,7 +987,7 @@ if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PATH" == "$XHTTP_PATH" ]]; t
 fi
 prompt_yn WARP_MODE "出口" "warp-masque" "直连" "warp-masque" "direct"
 prompt_yn ROUTING_MODE "服务端路由" "完整写入" "不写" "full" "none"
-prompt_yn SUB_MODE "订阅短链" "开启（经 Tunnel 路由）" "不开" "on" "off"
+prompt_yn SUB_MODE "订阅短链" "开启" "不开" "on" "off"
 if [[ "$SUB_MODE" == on ]]; then
   prompt_port SUB_PORT "订阅本地端口（只监听 127.0.0.1）" 10003
   if [[ -z "${SUB_PATH:-}" && -t 0 ]]; then
