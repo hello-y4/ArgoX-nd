@@ -862,20 +862,33 @@ SYSCTL_EOF
 }
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
-  echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、cloudflared 服务及 /etc/cloudflared（含 token 配置）、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
+  # 复用已有 Tunnel 安装时写了标记：cloudflared 是原有服务，卸载不删
+  local reused=0
+  [[ -f /etc/argo-node/reused-tunnel ]] && reused=1
+  if [[ "$reused" == 1 ]]; then
+    echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
+    echo "检测到复用已有 Tunnel：保留 cloudflared 服务与 /etc/cloudflared 不动"
+  else
+    echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、cloudflared 服务及 /etc/cloudflared（含 token 配置）、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
+  fi
   echo "Cloudflare 面板里的 Tunnel 与路由要自己删"
   local ans=""
   read -r -p "输入 yes 确认删除: " ans || true
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
   local svc
-  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared; do
+  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel; do
     systemctl disable --now "$svc" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$svc.service"
   done
+  if [[ "$reused" == 0 ]]; then
+    systemctl disable --now cloudflared >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/cloudflared.service
+  fi
   systemctl daemon-reload
   rm -f /etc/sysctl.d/99-argo-node-bbr.conf
   sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-  rm -rf /usr/local/argo-node /etc/argo-node /etc/cloudflared
+  rm -rf /usr/local/argo-node /etc/argo-node
+  [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
   rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
   log "卸载完成（面板 Tunnel 自己删）"
 }
@@ -1503,8 +1516,12 @@ QUICK_SVC_EOF
   fi
   log "临时域名: $DOMAIN（服务重启后会变，链接需重新生成）"
 elif [[ "$REUSED_TUNNEL" == 1 || -n "$EXISTING_TUNNEL_ID" ]]; then
+  # 写标记：卸载时凭此保留原有 cloudflared 服务与 /etc/cloudflared
+  mkdir -p "$CONFIG_DIR"
+  printf '%s\n' "${EXISTING_TUNNEL_ID:-reused}" >"$CONFIG_DIR/reused-tunnel"
   log "复用本机已有 cloudflared 服务，未重注册（原 Tunnel 不受影响）"
 elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
+  rm -f "$CONFIG_DIR/reused-tunnel"
   install_cloudflared
   log "注册 cloudflared 服务（token 不打印）"
   # 不用 cloudflared service install：带 --protocol 时可能退出 0 却没生成 unit，
