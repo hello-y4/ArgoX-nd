@@ -32,8 +32,8 @@
 #   NODE_MODE     both | ws | xhttp，默认 both（菜单可选单节点）
 #   WS_PORT       WS 本地端口，默认 10001（只监听 127.0.0.1）
 #   XHTTP_PORT    XHTTP 本地端口，默认 10002（只监听 127.0.0.1）
-#   WS_PATH       WS 路径（回车随机 16 位）
-#   XHTTP_PATH    XHTTP 路径（回车随机 16 位）
+#   WS_PATH       WS 路径（默认随机 16 位，可预设）
+#   XHTTP_PATH    XHTTP 路径（默认随机 16 位，可预设）
 #   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque
 #                 （注册复用，存 /etc/argo-node/warp-reg.json）
 #   ROUTING_MODE  full | none，默认 full
@@ -969,14 +969,6 @@ WS_PORT="${WS_PORT:-10001}"
 XHTTP_PORT="${XHTTP_PORT:-10002}"
 if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PORT" == "$XHTTP_PORT" ]]; then
   die "WS 与 XHTTP 本地端口不能相同（都是 TCP $WS_PORT）"
-fi
-if [[ "$NEED_WS" == 1 && -z "${WS_PATH:-}" ]]; then
-  prompt WS_PATH "WS 路径（自定义输入 / 回车随机生成）" ""
-  [[ -n "$WS_PATH" ]] || { WS_PATH="$(rand_alnum 16)"; printf '      %s→ 随机路径: /%s%s\n' "$C_GREEN" "$WS_PATH" "$C_RESET"; }
-fi
-if [[ "$NEED_XHTTP" == 1 && -z "${XHTTP_PATH:-}" ]]; then
-  prompt XHTTP_PATH "XHTTP 路径（自定义输入 / 回车随机生成）" ""
-  [[ -n "$XHTTP_PATH" ]] || { XHTTP_PATH="$(rand_alnum 16)"; printf '      %s→ 随机路径: /%s%s\n' "$C_GREEN" "$XHTTP_PATH" "$C_RESET"; }
 fi
 WS_PATH="${WS_PATH:-$(rand_alnum 16)}"; WS_PATH="${WS_PATH#/}"; WS_PATH="${WS_PATH%/}"
 XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 16)}"; XHTTP_PATH="${XHTTP_PATH#/}"; XHTTP_PATH="${XHTTP_PATH%/}"
