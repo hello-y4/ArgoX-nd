@@ -44,12 +44,14 @@
 #   CLASH_SUB_PATH Clash 短链路径（自定义 / 回车默认 <SUB_PATH>-clash）
 #   ASSUME_YES    1 = 跳过确认
 #
-# 固定模式给了 CF API token 就全自动（建 Tunnel + 路径路由 + CNAME +
-# 注册 cloudflared）；任一步失败回退手动，装完打印路由清单照着填。
+# 固定模式给了 CF API token 就全自动：本机已有 cloudflared 在跑则复用
+# 已有 Tunnel（不新建、不重注册，只把 Argo 路由合并进其 ingress 并保留
+# 原有路由，DNS 指向已有 Tunnel）；没有才建 Tunnel + 路径路由 + CNAME +
+# 注册 cloudflared。任一步失败回退手动，装完打印路由清单照着填。
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.7"
+SCRIPT_VERSION="0.3.8"
 DRY_RUN=0
 SELF_TEST=0
 for arg in "$@"; do
@@ -508,22 +510,74 @@ YAML
 # 订阅短链服务（python3 标准库，只认两条精确路径，其余 404，不记访问日志）
 # ---------- Tunnel ingress（固定模式全自动，同域名靠路径分流） ----------
 # path 是正则：WS/订阅精确匹配，XHTTP 允许子路径（packet-up 带会话路径）。
-build_ingress_json() {
+build_argo_routes_json() { # 只输出 Argo 路由数组（不含 404 兜底）
   local sub_on=0; [[ "${SUB_MODE:-off}" == on ]] && sub_on=1
   jq -n --arg host "$DOMAIN" \
-    --argjson need_ws "$NEED_WS" --arg ws_path "^/${WS_PATH}\$" \
+    --argjson need_ws "$NEED_WS" --arg ws_path "^/${WS_PATH}$" \
     --arg ws_svc "http://localhost:$WS_PORT" \
-    --argjson need_xhttp "$NEED_XHTTP" --arg xh_path "^/${XHTTP_PATH}(/.*)?\$" \
+    --argjson need_xhttp "$NEED_XHTTP" --arg xh_path "^/${XHTTP_PATH}(/.*)?$" \
     --arg xh_svc "http://localhost:$XHTTP_PORT" \
-    --argjson sub_on "$sub_on" --arg sub_path "^/${SUB_PATH:-}\$" \
-    --arg clash_path "^/${CLASH_SUB_PATH:-}\$" \
+    --argjson sub_on "$sub_on" --arg sub_path "^/${SUB_PATH:-}$" \
+    --arg clash_path "^/${CLASH_SUB_PATH:-}$" \
     --arg sub_svc "http://localhost:${SUB_PORT:-10003}" \
-    '{config:{ingress:(
-       (if $need_ws == 1 then [{hostname:$host, path:$ws_path, service:$ws_svc}] else [] end)
-       + (if $need_xhttp == 1 then [{hostname:$host, path:$xh_path, service:$xh_svc}] else [] end)
-       + (if $sub_on == 1 then [{hostname:$host, path:$clash_path, service:$sub_svc},
-                                 {hostname:$host, path:$sub_path, service:$sub_svc}] else [] end)
-       + [{service:"http_status:404"}])}}'
+    '((if $need_ws == 1 then [{hostname:$host, path:$ws_path, service:$ws_svc}] else [] end)
+      + (if $need_xhttp == 1 then [{hostname:$host, path:$xh_path, service:$xh_svc}] else [] end)
+      + (if $sub_on == 1 then [{hostname:$host, path:$clash_path, service:$sub_svc},
+                                {hostname:$host, path:$sub_path, service:$sub_svc}] else [] end))'
+}
+build_ingress_json() {
+  jq -n --argjson routes "$(build_argo_routes_json)" \
+    '{config:{ingress:($routes + [{service:"http_status:404"}])}}'
+}
+# 把 Argo 路由合并进已有 Tunnel 的 ingress（stdin=已有 ingress 数组）：
+# 保留原有路由；删同域名下旧 Argo 路由（同 path 或同本地端口，重跑随机
+# 路径不残留）；新路由插在 404 兜底前，没有兜底则补一条。
+merge_ingress_json() {
+  jq --arg host "$DOMAIN" --argjson new "$(build_argo_routes_json)" '
+    (if type == "array" then . else [] end) as $old
+    | ($new | map(.path)) as $paths
+    | ($new | map(.service)) as $svcs
+    | ([$old[] | select((.hostname // "") == "" and ((.service // "") | startswith("http_status")))] | first // {service:"http_status:404"}) as $catchall
+    | {config:{ingress:(
+        [$old[] | select(
+           (((.hostname // "") == "" and ((.service // "") | startswith("http_status"))) | not)
+           and (((.hostname // "") == $host
+                 and (((.path // "") | IN($paths[])) or ((.service // "") | IN($svcs[])))) | not))]
+        + $new + [$catchall])}}'
+}
+# 检测本机是否已有 cloudflared 服务在跑，输出其 Tunnel ID（没有则空）。
+# 依次从环境文件/配置文件/凭据 JSON/token 解码/日志里找 UUID，不打印 token。
+detect_existing_tunnel_id() {
+  systemctl is-active --quiet cloudflared 2>/dev/null || return 0
+  local uuid_re='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+  local f id tok
+  for f in "$CONFIG_DIR/cloudflared.env" /etc/cloudflared/config.yml \
+           /etc/cloudflared/config.yaml "$HOME/.cloudflared/config.yml" \
+           "$HOME/.cloudflared/config.yaml"; do
+    [[ -r "$f" ]] || continue
+    id="$(grep -oiE "tunnel[[:space:]]*[:=][[:space:]]*$uuid_re" "$f" 2>/dev/null \
+      | grep -oiE "$uuid_re" | head -1 || true)"
+    [[ -n "$id" ]] && { printf '%s' "$id"; return 0; }
+  done
+  for f in /etc/cloudflared/*.json "$HOME"/.cloudflared/*.json; do
+    [[ -r "$f" ]] || continue
+    id="$(grep -oiE "\"TunnelID\"[[:space:]]*:[[:space:]]*\"$uuid_re\"" "$f" 2>/dev/null \
+      | grep -oiE "$uuid_re" | head -1 || true)"
+    [[ -n "$id" ]] && { printf '%s' "$id"; return 0; }
+  done
+  tok="$(grep -rhoE 'TUNNEL_TOKEN=[A-Za-z0-9+/=_-]+' \
+           "$CONFIG_DIR/cloudflared.env" /etc/systemd/system/cloudflared.service 2>/dev/null \
+         | head -1 | cut -d= -f2- || true)"
+  if [[ -z "$tok" ]]; then
+    tok="$(systemctl cat cloudflared 2>/dev/null \
+      | grep -oE -- '--token[= ][A-Za-z0-9+/=_-]+' | head -1 | sed 's/^--token[= ]//' || true)"
+  fi
+  if [[ -n "$tok" ]]; then
+    id="$(printf '%s' "$tok" | base64 -d 2>/dev/null | grep -oiE "$uuid_re" | head -1 || true)"
+    [[ -n "$id" ]] && { printf '%s' "$id"; return 0; }
+  fi
+  journalctl -u cloudflared -n 200 --no-pager 2>/dev/null \
+    | grep -oiE "(tunnelID|Tunnel ID)[= :]+$uuid_re" | grep -oiE "$uuid_re" | tail -1 || true
 }
 
 # ---------- 订阅短链服务（内嵌 Python） ----------
@@ -718,6 +772,14 @@ if [[ "$SELF_TEST" == 1 ]]; then
     and .config.ingress[4].service == "http_status:404"' >/dev/null
   SUB_MODE=off
   build_ingress_json | jq -e '(.config.ingress | length) == 3' >/dev/null
+  SUB_MODE=on
+  printf '%s' '[{"hostname":"other.example.com","service":"http://localhost:8080"},{"hostname":"node.example.com","path":"^/oldpath$","service":"http://localhost:10001"},{"service":"http_status:404"}]' \
+    | merge_ingress_json | jq -e '
+      (.config.ingress | length) == 6
+      and .config.ingress[0].hostname == "other.example.com"
+      and ([.config.ingress[] | select(.path == "^/oldpath$")] | length) == 0
+      and .config.ingress[1].path == "^/wstestpath$"
+      and .config.ingress[5].service == "http_status:404"' >/dev/null
   if command -v python3 >/dev/null; then
     _sub_tmp="$(mktemp)"
     build_sub_server_py >"$_sub_tmp"
@@ -853,13 +915,17 @@ fi
 ui_title "Argo 节点搭建（无面板，WS + XHTTP）"
 prompt_yn TUNNEL_MODE "隧道模式" "固定隧道（自有域名 + token）" "临时隧道（trycloudflare 随机域名）" "fixed" "quick"
 case "$TUNNEL_MODE" in fixed|quick) ;; *) die "TUNNEL_MODE 只能是 fixed/quick" ;; esac
-CF_AUTO=0; CF_AUTO_OK=0
+CF_AUTO=0; CF_AUTO_OK=0; REUSED_TUNNEL=0; EXISTING_TUNNEL_ID=""
 if [[ "$TUNNEL_MODE" == fixed ]]; then
+  EXISTING_TUNNEL_ID="$(detect_existing_tunnel_id)"
+  if [[ -n "$EXISTING_TUNNEL_ID" ]]; then
+    log "检测到本机已有 cloudflared 在跑（Tunnel $EXISTING_TUNNEL_ID）：复用已有 Tunnel，不新建、不重注册，只合并 Argo 路由"
+  fi
   prompt DOMAIN "节点域名（如 node.example.com）" ""
   DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN%/}"
   [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$DOMAIN" != *".."* ]] \
     || die "域名格式不对: $DOMAIN（填 Tunnel 公共主机名，如 node.example.com）"
-  prompt_secret CF_API_TOKEN "Cloudflare API token（Zone Read + DNS Edit + Tunnel Edit，全自动建 Tunnel/路由/DNS）"
+  prompt_secret CF_API_TOKEN "Cloudflare API token（Zone Read + DNS Edit + Tunnel Edit，全自动${EXISTING_TUNNEL_ID:+合并路由进已有 Tunnel}${EXISTING_TUNNEL_ID:-建 Tunnel/路由/DNS}）"
   if [[ -n "${CF_API_TOKEN:-}" ]]; then
     if [[ "$DRY_RUN" == 1 ]]; then
       CF_AUTO=1
@@ -891,12 +957,14 @@ if [[ "$TUNNEL_MODE" == fixed ]]; then
         CF_API_TOKEN=""
       fi
     fi
-    if [[ "$CF_AUTO" == 1 ]]; then
+    if [[ "$CF_AUTO" == 1 && -z "$EXISTING_TUNNEL_ID" ]]; then
       prompt TUNNEL_NAME "Tunnel 名称" "ArgoX-nd-$DOMAIN"
       [[ "$TUNNEL_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || die "Tunnel 名称只能是字母、数字、.、-、_"
     fi
   fi
-  [[ "$CF_AUTO" == 1 ]] || prompt_secret TUNNEL_TOKEN "Cloudflare Tunnel token（手动模式）"
+  if [[ "$CF_AUTO" != 1 && -z "$EXISTING_TUNNEL_ID" ]]; then
+    prompt_secret TUNNEL_TOKEN "Cloudflare Tunnel token（手动模式）"
+  fi
 else
   DOMAIN=""
   TUNNEL_TOKEN=""
@@ -1050,7 +1118,7 @@ cat <<EOF
   ${C_BOLD}出口${C_RESET}    $([[ "$WARP_MODE" == warp-masque ]] && echo "warp-masque（注册 WARP 设备，兜底/STUN 走 WARP，失败回退直连）" || echo "VPS 直连")
   ${C_BOLD}路由${C_RESET}    $ROUTING_MODE（完整 9 条 + Geodata 每天 04:00 自动更新）
   ${C_BOLD}版本${C_RESET}    Xray-core $XRAY_VERSION（官方）
-  ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ "$CF_AUTO" == 1 ]] && echo "固定隧道全自动：建 Tunnel ${TUNNEL_NAME:-} + 路径路由 + CNAME + 注册 cloudflared（$CF_PROTOCOL）" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务，路由装完手动加" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装），路由装完手动加")))
+  ${C_BOLD}隧道${C_RESET}    $([[ "$TUNNEL_MODE" == quick ]] && echo "临时隧道 quick tunnel（$CF_PROTOCOL）-> 分流端口 $DISPATCH_PORT（重启域名会变）" || ([[ "$CF_AUTO" == 1 ]] && echo "固定隧道全自动：$([[ -n "$EXISTING_TUNNEL_ID" ]] && echo "复用已有 Tunnel $EXISTING_TUNNEL_ID，合并 Argo 路由（保留原路由）+ CNAME，不重注册 cloudflared" || echo "建 Tunnel ${TUNNEL_NAME:-} + 路径路由 + CNAME + 注册 cloudflared（$CF_PROTOCOL）")" || ([[ -n "${TUNNEL_TOKEN:-}" ]] && echo "固定隧道，安装 cloudflared 并用 token 注册服务，路由装完手动加" || echo "固定隧道，没给 token，跳过 cloudflared 注册（自己装），路由装完手动加")))
   ${C_BOLD}订阅${C_RESET}    $([[ "$SUB_MODE" == on ]] && echo "短链本地 $SUB_PORT，路径 /$SUB_PATH 与 /$CLASH_SUB_PATH（经 Tunnel 路由）" || echo "不开启短链，只打印链接 + Clash 配置文件")
 EOF
 ui_line
@@ -1282,30 +1350,61 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
         "https://api.cloudflare.com/client/v4$path"
     fi
   }
-  log "Cloudflare 全自动：Tunnel $TUNNEL_NAME + 路径路由 + CNAME"
-  TUNNEL_ID="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$TUNNEL_NAME" 2>/dev/null \
-    | jq -r '[.result[]? | select(.deleted_at == null)][0].id // empty' 2>/dev/null || true)"
-  if [[ -z "$TUNNEL_ID" ]]; then
-    jq -n --arg name "$TUNNEL_NAME" '{name:$name, config_src:"cloudflare"}' \
-      >"$TMPDIR_WORK/tunnel.json"
-    TUNNEL_ID="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null \
-      | jq -r '.result.id // empty' 2>/dev/null || true)"
-  fi
-  if [[ -z "$TUNNEL_ID" ]]; then
-    warn "Tunnel 创建/查找失败（token 缺 Cloudflare Tunnel Edit 权限？），回退手动清单"
-  else
-    log "Tunnel 已就绪: $TUNNEL_NAME"
-    if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
-      TUNNEL_TOKEN="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token" 2>/dev/null \
-        | jq -r '.result // empty' 2>/dev/null || true)"
-      [[ -n "$TUNNEL_TOKEN" ]] || warn "取 Tunnel token 失败，cloudflared 需手动注册"
+  TUNNEL_ID=""; _tunnel_ok=0
+  if [[ -n "$EXISTING_TUNNEL_ID" ]]; then
+    # 复用已有 Tunnel：只核对存在且为远程管理，不新建、不取 token、不重注册
+    _tinfo="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$EXISTING_TUNNEL_ID" 2>/dev/null || true)"
+    TUNNEL_NAME="$(jq -r '.result.name // empty' <<<"$_tinfo" 2>/dev/null || true)"
+    _tsrc="$(jq -r '.result.config_src // empty' <<<"$_tinfo" 2>/dev/null || true)"
+    _tdel="$(jq -r '.result.deleted_at // empty' <<<"$_tinfo" 2>/dev/null || true)"
+    if [[ -n "$TUNNEL_NAME" && -z "$_tdel" && "$_tsrc" == "cloudflare" ]]; then
+      TUNNEL_ID="$EXISTING_TUNNEL_ID"; REUSED_TUNNEL=1; _tunnel_ok=1
+      log "复用已有 Tunnel: $TUNNEL_NAME（$TUNNEL_ID），合并 Argo 路由，保留原有路由"
+    elif [[ -n "$TUNNEL_NAME" && "$_tsrc" != "cloudflare" ]]; then
+      warn "已有 Tunnel $TUNNEL_NAME 是本地管理（config_src=$_tsrc），API 改不了其 ingress；不新建不重注册，按装完清单手动把 Argo 路由加进它的配置文件"
+    else
+      warn "已有 Tunnel $EXISTING_TUNNEL_ID 在此账号查不到（token 权限/账号不一致？）；不新建不重注册，回退手动清单"
     fi
+  else
+    log "Cloudflare 全自动：Tunnel $TUNNEL_NAME + 路径路由 + CNAME"
+    TUNNEL_ID="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$TUNNEL_NAME" 2>/dev/null \
+      | jq -r '[.result[]? | select(.deleted_at == null)][0].id // empty' 2>/dev/null || true)"
+    if [[ -z "$TUNNEL_ID" ]]; then
+      jq -n --arg name "$TUNNEL_NAME" '{name:$name, config_src:"cloudflare"}' \
+        >"$TMPDIR_WORK/tunnel.json"
+      TUNNEL_ID="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null \
+        | jq -r '.result.id // empty' 2>/dev/null || true)"
+    fi
+    if [[ -z "$TUNNEL_ID" ]]; then
+      warn "Tunnel 创建/查找失败（token 缺 Cloudflare Tunnel Edit 权限？），回退手动清单"
+    else
+      _tunnel_ok=1
+      log "Tunnel 已就绪: $TUNNEL_NAME"
+      if [[ -z "${TUNNEL_TOKEN:-}" ]]; then
+        TUNNEL_TOKEN="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/token" 2>/dev/null \
+          | jq -r '.result // empty' 2>/dev/null || true)"
+        [[ -n "$TUNNEL_TOKEN" ]] || warn "取 Tunnel token 失败，cloudflared 需手动注册"
+      fi
+    fi
+  fi
+  if [[ "$_tunnel_ok" == 1 ]]; then
     _routes_ok=0; _dns_ok=0
-    build_ingress_json >"$TMPDIR_WORK/ingress.json"
-    if cf_api PUT "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
+    if [[ "$REUSED_TUNNEL" == 1 ]]; then
+      _cur="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" 2>/dev/null \
+        | jq -c '.result.config.ingress // []' 2>/dev/null || true)"
+      if [[ -n "$_cur" ]]; then
+        printf '%s' "$_cur" | merge_ingress_json >"$TMPDIR_WORK/ingress.json"
+      else
+        warn "读已有 Tunnel ingress 失败，为免覆盖原路由不写入，手动加 Argo 路由"
+        : >"$TMPDIR_WORK/ingress.json"
+      fi
+    else
+      build_ingress_json >"$TMPDIR_WORK/ingress.json"
+    fi
+    if [[ -s "$TMPDIR_WORK/ingress.json" ]] && cf_api PUT "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" \
          "$TMPDIR_WORK/ingress.json" 2>/dev/null | jq -e '.success' >/dev/null 2>&1; then
       _routes_ok=1
-      log "Tunnel 路由已写（$DOMAIN 靠路径分流到本地端口）"
+      log "Tunnel 路由已写（$DOMAIN 靠路径分流到本地端口$([[ "$REUSED_TUNNEL" == 1 ]] && echo '，原有路由保留'))"
     else
       warn "Tunnel 路由写入失败，稍后在面板手动加公共主机名"
     fi
@@ -1403,6 +1502,8 @@ QUICK_SVC_EOF
     die "临时隧道域名获取失败，查上方日志后重跑"
   fi
   log "临时域名: $DOMAIN（服务重启后会变，链接需重新生成）"
+elif [[ "$REUSED_TUNNEL" == 1 || -n "$EXISTING_TUNNEL_ID" ]]; then
+  log "复用本机已有 cloudflared 服务，未重注册（原 Tunnel 不受影响）"
 elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   install_cloudflared
   log "注册 cloudflared 服务（token 不打印）"
@@ -1451,6 +1552,8 @@ CF_SVC_EOF
 else
   if [[ "$CF_AUTO_OK" == 1 ]]; then
     warn "路由与 CNAME 已自动写入，但没拿到 Tunnel token，cloudflared 需自己注册（面板 Tunnel -> Install connector）"
+  elif [[ -n "$EXISTING_TUNNEL_ID" ]]; then
+    warn "本机已有 Tunnel 未自动合并成功，按下面清单把 Argo 路由手动加进已有 Tunnel（不要新建/重注册）"
   else
     warn "没给 Tunnel token，跳过 cloudflared 安装注册；自己装好后按下面路由填"
   fi
@@ -1580,7 +1683,7 @@ $(if [[ "$TUNNEL_MODE" == quick ]]; then
   echo "注意：argo-quick-tunnel 服务重启后域名会变，本汇总与链接随即作废，重跑脚本重新生成。"
 else
   if [[ "$CF_AUTO_OK" == 1 ]]; then
-    echo "Cloudflare Tunnel 已全自动建好（${TUNNEL_NAME:-}）：路径路由与 CNAME 已写入，无需面板操作。路由清单："
+    echo "$([[ "$REUSED_TUNNEL" == 1 ]] && echo "已复用本机已有 Tunnel（${TUNNEL_NAME:-}）：Argo 路由已合并进其 ingress（原有路由保留），CNAME 已写入，无需面板操作。Argo 路由清单：" || echo "Cloudflare Tunnel 已全自动建好（${TUNNEL_NAME:-}）：路径路由与 CNAME 已写入，无需面板操作。路由清单：")"
   else
     echo "Cloudflare 面板 Tunnel 公共主机名路由（逐条添加）："
   fi
@@ -1594,7 +1697,7 @@ chmod 600 "$SUMMARY"
 if [[ "$TUNNEL_MODE" == quick ]]; then
   ui_title "完成：临时隧道已通（重启域名会变）"
 elif [[ "$CF_AUTO_OK" == 1 ]]; then
-  ui_title "完成：Tunnel 已全自动建好"
+  ui_title "$([[ "$REUSED_TUNNEL" == 1 ]] && echo "完成：已复用已有 Tunnel，Argo 路由已合并" || echo "完成：Tunnel 已全自动建好")"
 else
   ui_title "完成：先在 Cloudflare 面板加 Tunnel 路由"
 fi
@@ -1602,7 +1705,7 @@ cat <<EOF
 $(if [[ "$TUNNEL_MODE" == quick ]]; then
   echo "  ${C_BOLD}临时域名${C_RESET}: $DOMAIN（quick tunnel -> 分流端口 $DISPATCH_PORT，服务重启后域名会变，链接作废重跑脚本）"
 elif [[ "$CF_AUTO_OK" == 1 ]]; then
-  echo "  ${C_BOLD}Tunnel${C_RESET} ${TUNNEL_NAME:-} 已全自动建好，路径路由与 CNAME 已写入："
+  echo "  ${C_BOLD}Tunnel${C_RESET} ${TUNNEL_NAME:-} $([[ "$REUSED_TUNNEL" == 1 ]] && echo "（复用已有，原路由保留）Argo 路由已合并，CNAME 已写入：" || echo "已全自动建好，路径路由与 CNAME 已写入：")"
   printf '%s' "$ROUTES_BLOCK"
 else
   echo "  ${C_BOLD}公共主机名路由${C_RESET}（Zero Trust -> Networks -> Tunnels -> 你的 Tunnel -> Public Hostname，逐条添加）："
