@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.13"
+SCRIPT_VERSION="0.3.14"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -1032,6 +1032,13 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "Group=[a]rgo-sub" "$0" || die "self-test 失败：订阅 unit 组缺失"
   grep -q "chmod 640" "$0" || die "self-test 失败：订阅文件组读权限缺失"
   grep -q "SELF_TEST_SCENARIOS" "$0" || die "self-test 失败：场景测试缺失"
+  grep -q "# ArgoX-nd manage[d]" "$0" || die "self-test 失败：BBR 所有权标记缺失"
+  grep -q "bbr_conf_is_ours" "$0" || die "self-test 失败：BBR 应只认标记"
+  grep -q "bbr-conf-orig.txt" "$0" || die "self-test 失败：用户 BBR 原文件备份缺失"
+  grep -q "ROLLBACK_SERVICES" "$0" || die "self-test 失败：回滚应记录服务启用状态"
+  grep -q "sub-server.py" "$0" || die "self-test 失败：回滚应含订阅脚本"
+  grep -q "dispatch.py" "$0" || die "self-test 失败：回滚应含分流脚本"
+  grep -q "尝试恢复该源并验证" "$0" || die "self-test 失败：apt 源应尝试恢复验证"
   if grep -q "acme[.]sh" "$0"; then die "self-test 失败：本项目不应装 acme"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1096,8 +1103,16 @@ do_system_update() {
     || warn "系统更新未完全成功"
   log "系统更新完成"
 }
+BBR_CONF="/etc/sysctl.d/99-argo-node-bbr.conf"
+BBR_MARKER="# ArgoX-nd managed"
+bbr_conf_is_ours() { [[ -f "$BBR_CONF" && "$(head -1 "$BBR_CONF" 2>/dev/null)" == "$BBR_MARKER" ]]; }
 backup_bbr_prev() {
   mkdir -p /etc/argo-node
+  # 同名文件无所有权标记 = 用户自己的，先完整备份再覆盖，restore 时还原
+  if [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours && [[ ! -f /etc/argo-node/bbr-conf-orig.txt ]]; then
+    cp -a "$BBR_CONF" /etc/argo-node/bbr-conf-orig.txt
+    log "检测到用户原有 $BBR_CONF（无脚本标记），已备份，卸载/关闭 BBR 时还原"
+  fi
   if [[ ! -f /etc/argo-node/bbr-prev.txt ]]; then
     {
       echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
@@ -1105,24 +1120,42 @@ backup_bbr_prev() {
     } >/etc/argo-node/bbr-prev.txt
   fi
 }
-do_bbr() {
-  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+write_bbr_conf() {
   backup_bbr_prev
-  cat >/etc/sysctl.d/99-argo-node-bbr.conf <<'SYSCTL_EOF'
+  cat >"$BBR_CONF" <<SYSCTL_EOF
+$BBR_MARKER
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-  sysctl -p /etc/sysctl.d/99-argo-node-bbr.conf >/dev/null 2>&1 || true
+  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || true
+}
+do_bbr() {
+  [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  write_bbr_conf
   log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
 }
-restore_bbr_prev() { # 按 bbr-prev.txt 恢复；无记录返回1不强行改
-  [[ -f /etc/argo-node/bbr-prev.txt ]] || return 1
-  local _cc _qd
-  _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
-  _qd="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
-  [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
-  [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
-  rm -f /etc/argo-node/bbr-prev.txt
+restore_bbr_prev() { # 还原 orig 文件/原始参数；只删带标记的脚本 conf；无记录且非脚本文件返回1不强行改
+  local _did=0
+  if [[ -f /etc/argo-node/bbr-conf-orig.txt ]]; then
+    cp -a /etc/argo-node/bbr-conf-orig.txt "$BBR_CONF"
+    rm -f /etc/argo-node/bbr-conf-orig.txt
+    _did=1
+  elif bbr_conf_is_ours; then
+    rm -f "$BBR_CONF"
+    _did=1
+  fi
+  if [[ -f /etc/argo-node/bbr-prev.txt ]]; then
+    local _cc _qd
+    _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+    _qd="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+    [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
+    [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+    rm -f /etc/argo-node/bbr-prev.txt
+    _did=1
+  fi
+  # 还原了用户 orig conf 时按其内容生效
+  [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours && sysctl -p "$BBR_CONF" >/dev/null 2>&1 || true
+  [[ "$_did" == 1 ]]
 }
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
@@ -1149,8 +1182,7 @@ do_uninstall() {
     rm -f /etc/systemd/system/cloudflared.service
   fi
   systemctl daemon-reload
-  rm -f /etc/sysctl.d/99-argo-node-bbr.conf
-  restore_bbr_prev || echo "无 BBR 原始记录，仅删除 BBR 配置，不改当前拥塞控制参数"
+  restore_bbr_prev || echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
   rm -rf /usr/local/argo-node /etc/argo-node
   [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
   rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
@@ -1448,46 +1480,74 @@ if [[ "$EXISTING" == 1 ]]; then
   log "检测到已有 argo-node 安装：默认全新重装（直接覆盖，全部凭据重新生成）"
 fi
 
-# 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留
-if [[ "$TUNNEL_MODE" == fixed ]]; then
-  systemctl disable --now argo-quick-tunnel argo-dispatch >/dev/null 2>&1 || true
-else
-  systemctl disable --now cloudflared >/dev/null 2>&1 || true
-fi
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
 ROLLBACK_FILES=(
-  "$CONFIG_DIR/config.json" "$INSTALL_DIR/xray" "$CONFIG_DIR/sub.env"
-  "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json"
+  "$CONFIG_DIR/config.json" "$INSTALL_DIR/xray"
+  "$INSTALL_DIR/geoip.dat" "$INSTALL_DIR/geosite.dat"
+  "$INSTALL_DIR/sub-server.py" "$INSTALL_DIR/dispatch.py"
+  "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
+  "$CONFIG_DIR/dispatch.env" "$CONFIG_DIR/cloudflared.env"
+  "$CONFIG_DIR/warp-reg.json" "$CONFIG_DIR/reused-tunnel"
   "$SUMMARY" "$CLASH_FILE"
   /etc/systemd/system/argo-node.service /etc/systemd/system/argo-node-sub.service
   /etc/systemd/system/argo-dispatch.service /etc/systemd/system/argo-quick-tunnel.service
-  /etc/systemd/system/cloudflared.service /etc/sysctl.d/99-argo-node-bbr.conf "$CONFIG_DIR/bbr-prev.txt"
+  /etc/systemd/system/cloudflared.service /etc/cloudflared/config.yml
+  /etc/sysctl.d/99-argo-node-bbr.conf
+  "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt"
 )
+ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
 backup_rollback() {
-  [[ "${EXISTING:-0}" == 1 ]] || return 0
   mkdir -p "$TMPDIR_WORK/rollback"
-  local i=0 f
+  : >"$TMPDIR_WORK/rollback/manifest"
+  local i=0 f mode
   for f in "${ROLLBACK_FILES[@]}"; do
-    if [[ -e "$f" ]]; then cp -a "$f" "$TMPDIR_WORK/rollback/$i"; echo "$i $f" >>"$TMPDIR_WORK/rollback/manifest"; fi
+    if [[ -e "$f" ]]; then
+      cp -a "$f" "$TMPDIR_WORK/rollback/$i"
+      mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"
+      printf '%s\t1\t%s\t%s\n' "$i" "$mode" "$f" >>"$TMPDIR_WORK/rollback/manifest"
+    else
+      printf '%s\t0\t-\t%s\n' "$i" "$f" >>"$TMPDIR_WORK/rollback/manifest"
+    fi
     i=$((i+1))
   done
-  log "旧配置/二进制/unit 已备份到临时目录（失败自动回滚，成功自动清理）"
+  : >"$TMPDIR_WORK/rollback/services"
+  local svc state
+  for svc in "${ROLLBACK_SERVICES[@]}"; do
+    state="$(systemctl is-enabled "$svc" 2>/dev/null || echo not-found)"
+    printf '%s\t%s\n' "$svc" "$state" >>"$TMPDIR_WORK/rollback/services"
+  done
+  log "完整状态快照已备份到临时目录（失败自动回滚含删新文件/还原权限与服务启用状态，成功自动清理）"
 }
 restore_rollback() {
   [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
-  local i f
-  while read -r i f; do
-    mkdir -p "$(dirname "$f")"
-    cp -a "$TMPDIR_WORK/rollback/$i" "$f" || true
+  local i exists mode f
+  while IFS=$'\t' read -r i exists mode f; do
+    if [[ "$exists" == 1 ]]; then
+      mkdir -p "$(dirname "$f")"
+      cp -a "$TMPDIR_WORK/rollback/$i" "$f" || true
+      [[ "$mode" != "-" ]] && chmod "$mode" "$f" 2>/dev/null || true
+    else
+      rm -f "$f"
+    fi
   done <"$TMPDIR_WORK/rollback/manifest"
   systemctl daemon-reload >/dev/null 2>&1 || true
+  if [[ -f "$TMPDIR_WORK/rollback/services" ]]; then
+    local svc state
+    while IFS=$'\t' read -r svc state; do
+      case "$state" in
+        enabled|enabled-runtime) systemctl enable "$svc" >/dev/null 2>&1 || true ;;
+        disabled) systemctl disable "$svc" >/dev/null 2>&1 || true ;;
+        *) : ;; # static/masked/not-found 等不强行改
+      esac
+    done <"$TMPDIR_WORK/rollback/services"
+  fi
 }
 on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
+  if restore_rollback; then warn "已回滚完整状态快照（文件/权限/服务启用状态）"; fi
   if [[ "${EXISTING:-0}" == 1 ]]; then
-    if restore_rollback; then warn "已回滚旧配置/二进制/unit"; fi
     warn "尝试恢复旧服务 argo-node / argo-node-sub"
     systemctl restart argo-node argo-node-sub >/dev/null 2>&1 || true
   fi
@@ -1495,6 +1555,13 @@ on_install_error() {
 }
 trap 'on_install_error $LINENO' ERR
 backup_rollback
+
+# 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留（快照之后，失败可恢复启用状态）
+if [[ "$TUNNEL_MODE" == fixed ]]; then
+  systemctl disable --now argo-quick-tunnel argo-dispatch >/dev/null 2>&1 || true
+else
+  systemctl disable --now cloudflared >/dev/null 2>&1 || true
+fi
 
 # ---------- 系统准备 ----------
 log "安装依赖"
@@ -1504,7 +1571,15 @@ if ! apt-get update -y; then
     warn "apt update 失败，临时备份禁用 cloudflared 源后重试"
     mv /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-argo
     if apt-get update -y; then
-      warn "已确认 cloudflared 源导致失败，原文件保留为 cloudflared.list.bak-argo"
+      warn "禁用 cloudflared 源后更新成功，尝试恢复该源并验证"
+      mv /etc/apt/sources.list.d/cloudflared.list.bak-argo /etc/apt/sources.list.d/cloudflared.list
+      if apt-get update -y; then
+        log "cloudflared 源恢复后更新正常（此前失败与该源无关或为临时问题），源已恢复"
+      else
+        mv /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-argo
+        warn "cloudflared 源恢复后更新仍失败，已再次禁用并保留备份 cloudflared.list.bak-argo，请修复该源后手动改回"
+        apt-get update -y || die "禁用 cloudflared 源后 apt update 仍失败，请检查其他软件源"
+      fi
     else
       mv /etc/apt/sources.list.d/cloudflared.list.bak-argo /etc/apt/sources.list.d/cloudflared.list
       die "apt update 失败且与 cloudflared 源无关，已恢复该源，请检查其他软件源"
@@ -1519,20 +1594,14 @@ apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3
 BBR_MODE="${BBR_MODE:-on}"
 case "$BBR_MODE" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
 if [[ "$BBR_MODE" == on ]]; then
-  backup_bbr_prev
-  cat >/etc/sysctl.d/99-argo-node-bbr.conf <<'SYSCTL_EOF'
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-SYSCTL_EOF
-  sysctl -p /etc/sysctl.d/99-argo-node-bbr.conf >/dev/null 2>&1 || true
+  write_bbr_conf
   log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
 else
-  if [[ -f /etc/sysctl.d/99-argo-node-bbr.conf ]]; then
-    rm -f /etc/sysctl.d/99-argo-node-bbr.conf
-    restore_bbr_prev || warn "无 BBR 原始记录，仅删除旧 BBR 配置，不改当前参数"
-    log "BBR_MODE=off，已移除旧 BBR 配置并恢复原始参数"
+  if bbr_conf_is_ours || [[ -f /etc/argo-node/bbr-conf-orig.txt || -f /etc/argo-node/bbr-prev.txt ]]; then
+    restore_bbr_prev || warn "无 BBR 原始记录，不改当前参数"
+    log "BBR_MODE=off，已移除脚本 BBR 配置并恢复原始参数/用户原文件"
   else
-    log "BBR_MODE=off，跳过 BBR"
+    log "BBR_MODE=off，跳过 BBR（无脚本 BBR 配置，用户同名文件不动）"
   fi
 fi
 
