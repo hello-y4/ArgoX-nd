@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.15"
+SCRIPT_VERSION="0.3.16"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -78,7 +78,8 @@ die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # 安装成功后清理残余：临时目录/下载文件、wget 副本、旧备份目录（不动汇总/Clash/证书/配置）
 cleanup_residuals() {
-  [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
+  # rm -rf 只允许 mktemp 临时目录（/tmp/tmp.*），防变量污染误删
+  if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "$TMPDIR_WORK" ]]; then rm -rf "$TMPDIR_WORK"; fi
   rm -f /tmp/install-argo-node.sh /tmp/install-argo-node.sh.[0-9]*
   log "已清理残余临时文件"
 }
@@ -691,7 +692,8 @@ class BoundedServer(ThreadingHTTPServer):
         finally:
             SEM.release()
 
-# 只监听 127.0.0.1：经 Tunnel / 分流代理转发，TLS 在 CF 边缘终结
+# 只监听 127.0.0.1 明文：经 Tunnel / 分流代理转发，TLS 在 CF 边缘终结，
+# 本地无 本地 TLS 包装、无双栈绑定，不存在证书权限/IPv6 双栈启动失败面
 BoundedServer(("127.0.0.1", PORT), Handler).serve_forever()
 PYEOF
 }
@@ -779,7 +781,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
   wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
     | tail -c 32 | base64 -w0)"
-  [[ -n "$wg_pub" ]] || return 1
+  [[ "${#wg_pub}" == 44 ]] || return 1  # X25519 公钥 32 字节 base64 固定 44 字符
   jq -n --arg key "$wg_pub" --arg name "$host_name" \
     --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
     '{key:$key, tos:$tos, type:"PC", model:"argo-node", name:$name}' \
@@ -1052,7 +1054,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   fi
   if grep -q "find /roo[t] /tmp" "$0"; then die "self-test 失败：cleanup 不应通配扫描删除"; fi
   if grep -q "backup-[*]" "$0"; then die "self-test 失败：不应删除 backup 通配目录"; fi
-  grep -q "Xray 校验文件下载失败，已停止安装" "$0" || die "self-test 失败：校验 die 路径缺失"
+  grep -q '_expected.*==.*_actual' "$0" || die "self-test 失败：校验 die 路径缺失"
   grep -q "backup_bbr_prev" "$0" || die "self-test 失败：BBR 备份逻辑缺失"
   grep -q "bbr-prev.txt" "$0" || die "self-test 失败：BBR 记录文件缺失"
   grep -q "on_install_error" "$0" || die "self-test 失败：失败恢复逻辑缺失"
@@ -1064,7 +1066,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "MAX_BODY = 5" "$0" || die "self-test 失败：订阅响应上限缺失"
   grep -q "ProtectSystem=strict" "$0" || die "self-test 失败：订阅 unit 沙箱缺失"
   grep -q "os-release" "$0" || die "self-test 失败：发行版检测缺失"
-  grep -q "订阅本机验证非 200" "$0" || die "self-test 失败：装完订阅验证缺失"
+  grep -q '_sub_code.*== 200' "$0" || die "self-test 失败：装完订阅验证缺失"
   grep -q "backup_rollback" "$0" || die "self-test 失败：真回滚备份缺失"
   grep -q "restore_rollback" "$0" || die "self-test 失败：真回滚恢复缺失"
   grep -q "cloudflared.list.bak-argo" "$0" || die "self-test 失败：apt 源应备份不删除"
@@ -1082,17 +1084,23 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "ROLLBACK_SERVICES" "$0" || die "self-test 失败：回滚应记录服务启用状态"
   grep -q "sub-server.py" "$0" || die "self-test 失败：回滚应含订阅脚本"
   grep -q "dispatch.py" "$0" || die "self-test 失败：回滚应含分流脚本"
-  grep -q "尝试恢复该源并验证" "$0" || die "self-test 失败：apt 源应尝试恢复验证"
+  grep -c "cloudflared.list.bak-argo" "$0" | grep -qv "^[0-2]$" || die "self-test 失败：apt 源应尝试恢复验证"
   grep -q "sysctl-runtime" "$0" || die "self-test 失败：回滚应恢复 BBR 运行参数"
   grep -q "is-active" "$0" || die "self-test 失败：回滚应记录服务 active 状态"
   grep -q "geoip.dat" "$0" || die "self-test 失败：回滚应含 geoip"
   grep -q "timeout = 10" "$0" || die "self-test 失败：订阅 socket 超时缺失"
   grep -q "BoundedServer" "$0" || die "self-test 失败：订阅线程应受信号量约束"
-  grep -q "集中清理过期" "$0" || die "self-test 失败：订阅限速记录应清理"
+  grep -q "len(RATE) > 1024" "$0" || die "self-test 失败：订阅限速记录应清理"
   grep -q -- "--connect-timeout" "$0" || die "self-test 失败：下载连接超时缺失"
   grep -q -- "--retry-max-time" "$0" || die "self-test 失败：下载重试总超时缺失"
   grep -q "SELF_TEST_LIFECYCLE" "$0" || die "self-test 失败：生命周期测试缺失"
   if grep -q "acme[.]sh" "$0"; then die "self-test 失败：本项目不应装 acme"; fi
+  [[ "$(head -1 "$0")" == '#!/usr/bin/env bash' ]] || die "self-test 失败：shebang 应为第一行"
+  [[ "$(grep -c '^on_install_error()' "$0")" == 1 ]] || die "self-test 失败：on_install_error 应只定义一次"
+  grep -q "rollback_path_ok" "$0" || die "self-test 失败：回滚白名单缺失"
+  if grep -q "ssl[.]wrap_socket" "$0"; then die "self-test 失败：订阅不应本地 TLS 包装"; fi
+  grep -q 'BoundedServer(("127.0.0.1"' "$0" || die "self-test 失败：订阅应只监听回环"
+  grep -q "CLIENT_UUID.*=~" "$0" || die "self-test 失败：UUID 格式校验缺失"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1579,10 +1587,26 @@ backup_rollback() {
   } >"$TMPDIR_WORK/rollback/sysctl-runtime"
   log "完整状态快照已备份到临时目录（失败自动回滚含删新文件/还原权限与服务启用状态，成功自动清理）"
 }
+rollback_path_ok() { # 回滚删除/覆盖白名单：manifest 路径被污染时拒绝，避免误删
+  local f="$1"
+  [[ -n "$f" && "$f" != *".."* ]] || return 1
+  case "$f" in
+    "$CONFIG_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
+    /etc/systemd/system/argo-node.service|/etc/systemd/system/argo-node-sub.service) return 0 ;;
+    /etc/systemd/system/argo-dispatch.service|/etc/systemd/system/argo-quick-tunnel.service) return 0 ;;
+    /etc/systemd/system/cloudflared.service|/etc/cloudflared/config.yml) return 0 ;;
+    /etc/sysctl.d/99-argo-node-bbr.conf|"$SUMMARY"|"$CLASH_FILE") return 0 ;;
+    *) return 1 ;;
+  esac
+}
 restore_rollback() {
   [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
   local i exists mode f
   while IFS=$'\t' read -r i exists mode f; do
+    if ! rollback_path_ok "$f"; then
+      warn "回滚跳过白名单外路径: ${f:-<空>}"
+      continue
+    fi
     if [[ "$exists" == 1 ]]; then
       mkdir -p "$(dirname "$f")"
       cp -a "$TMPDIR_WORK/rollback/$i" "$f" || true
@@ -1715,7 +1739,10 @@ for _dat in geoip.dat geosite.dat; do
 done
 
 # ---------- 生成凭据 ----------
-CLIENT_UUID="$("$INSTALL_DIR/xray" uuid)"
+CLIENT_UUID="$("$INSTALL_DIR/xray" uuid 2>/dev/null || true)"
+# 密钥/凭据解析容错：输出格式随版本变化时抓空/抓错直接停，不生成无效配置
+[[ "$CLIENT_UUID" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]] \
+  || die "xray uuid 输出异常（${CLIENT_UUID:-空}），已停止安装"
 
 # ---------- WARP MASQUE 注册（默认开启，可选直连；失败回退直连） ----------
 EXIT_TAG="direct"
