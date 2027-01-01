@@ -52,7 +52,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.11"
+SCRIPT_VERSION="0.3.12"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -929,6 +929,12 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "ProtectSystem=strict" "$0" || die "self-test 失败：订阅 unit 沙箱缺失"
   grep -q "os-release" "$0" || die "self-test 失败：发行版检测缺失"
   grep -q "订阅本机验证非 200" "$0" || die "self-test 失败：装完订阅验证缺失"
+  grep -q "backup_rollback" "$0" || die "self-test 失败：真回滚备份缺失"
+  grep -q "restore_rollback" "$0" || die "self-test 失败：真回滚恢复缺失"
+  grep -q "cloudflared.list.bak-argo" "$0" || die "self-test 失败：apt 源应备份不删除"
+  if grep -q "rm -f /etc/apt/sources.list.d/cloudflare[d]" "$0"; then die "self-test 失败：不应直接删除 cloudflared 源"; fi
+  grep -q "restore_bbr_prev" "$0" || die "self-test 失败：BBR 恢复逻辑缺失"
+  grep -q 'A-Za-z0-9/_-' "$0" || die "self-test 失败：路径字符集校验缺失"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1011,6 +1017,15 @@ SYSCTL_EOF
   sysctl -p /etc/sysctl.d/99-argo-node-bbr.conf >/dev/null 2>&1 || true
   log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
 }
+restore_bbr_prev() { # 按 bbr-prev.txt 恢复；无记录返回1不强行改
+  [[ -f /etc/argo-node/bbr-prev.txt ]] || return 1
+  local _cc _qd
+  _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+  _qd="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+  [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
+  [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+  rm -f /etc/argo-node/bbr-prev.txt
+}
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   # 复用已有 Tunnel 安装时写了标记：cloudflared 是原有服务，卸载不删
@@ -1037,15 +1052,7 @@ do_uninstall() {
   fi
   systemctl daemon-reload
   rm -f /etc/sysctl.d/99-argo-node-bbr.conf
-  if [[ -f /etc/argo-node/bbr-prev.txt ]]; then
-    _prev_cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
-    _prev_qdisc="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
-    sysctl -w "net.ipv4.tcp_congestion_control=${_prev_cc:-cubic}" >/dev/null 2>&1 || true
-    [[ -n "$_prev_qdisc" ]] && sysctl -w "net.core.default_qdisc=$_prev_qdisc" >/dev/null 2>&1 || true
-    rm -f /etc/argo-node/bbr-prev.txt
-  else
-    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
-  fi
+  restore_bbr_prev || echo "无 BBR 原始记录，仅删除 BBR 配置，不改当前拥塞控制参数"
   rm -rf /usr/local/argo-node /etc/argo-node
   [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
   rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
@@ -1232,8 +1239,8 @@ if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PORT" == "$XHTTP_PORT" ]]; t
 fi
 WS_PATH="${WS_PATH:-$(rand_alnum 16)}"; WS_PATH="${WS_PATH#/}"; WS_PATH="${WS_PATH%/}"
 XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 16)}"; XHTTP_PATH="${XHTTP_PATH#/}"; XHTTP_PATH="${XHTTP_PATH%/}"
-[[ "$WS_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "WS 路径只能是字母、数字、-、_"
-[[ "$XHTTP_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "XHTTP 路径只能是字母、数字、-、_"
+[[ "$WS_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$WS_PATH" != *".."* && "$WS_PATH" != *"//"* ]] || die "WS 路径只能是字母、数字、/、-、_，且不能含 .."
+[[ "$XHTTP_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$XHTTP_PATH" != *".."* && "$XHTTP_PATH" != *"//"* ]] || die "XHTTP 路径只能是字母、数字、/、-、_，且不能含 .."
 if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PATH" == "$XHTTP_PATH" ]]; then
   die "WS 与 XHTTP 路径不能相同（Tunnel 靠路径分流）"
 fi
@@ -1277,8 +1284,8 @@ done
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
 if [[ "$SUB_MODE" == on ]]; then
-  [[ "$SUB_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "短链路径只能是字母、数字、-、_"
-  [[ "$CLASH_SUB_PATH" =~ ^[A-Za-z0-9_-]+$ ]] || die "Clash 短链路径只能是字母、数字、-、_"
+  [[ "$SUB_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$SUB_PATH" != *".."* && "$SUB_PATH" != *"//"* ]] || die "短链路径只能是字母、数字、/、-、_，且不能含 .."
+  [[ "$CLASH_SUB_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$CLASH_SUB_PATH" != *".."* && "$CLASH_SUB_PATH" != *"//"* ]] || die "Clash 短链路径只能是字母、数字、/、-、_，且不能含 .."
   [[ "$SUB_PATH" != "$CLASH_SUB_PATH" ]] || die "两条短链路径不能相同"
   for _p in "$WS_PATH" "$XHTTP_PATH"; do
     [[ "$SUB_PATH" != "$_p" && "$CLASH_SUB_PATH" != "$_p" ]] \
@@ -1352,20 +1359,62 @@ fi
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
+ROLLBACK_FILES=(
+  "$CONFIG_DIR/config.json" "$INSTALL_DIR/xray" "$CONFIG_DIR/sub.env"
+  "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/warp-reg.json"
+  "$SUMMARY" "$CLASH_FILE"
+  /etc/systemd/system/argo-node.service /etc/systemd/system/argo-node-sub.service
+  /etc/systemd/system/argo-dispatch.service /etc/systemd/system/argo-quick-tunnel.service
+  /etc/systemd/system/cloudflared.service /etc/sysctl.d/99-argo-node-bbr.conf "$CONFIG_DIR/bbr-prev.txt"
+)
+backup_rollback() {
+  [[ "${EXISTING:-0}" == 1 ]] || return 0
+  mkdir -p "$TMPDIR_WORK/rollback"
+  local i=0 f
+  for f in "${ROLLBACK_FILES[@]}"; do
+    if [[ -e "$f" ]]; then cp -a "$f" "$TMPDIR_WORK/rollback/$i"; echo "$i $f" >>"$TMPDIR_WORK/rollback/manifest"; fi
+    i=$((i+1))
+  done
+  log "旧配置/二进制/unit 已备份到临时目录（失败自动回滚，成功自动清理）"
+}
+restore_rollback() {
+  [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
+  local i f
+  while read -r i f; do
+    mkdir -p "$(dirname "$f")"
+    cp -a "$TMPDIR_WORK/rollback/$i" "$f" || true
+  done <"$TMPDIR_WORK/rollback/manifest"
+  systemctl daemon-reload >/dev/null 2>&1 || true
+}
 on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
   if [[ "${EXISTING:-0}" == 1 ]]; then
+    if restore_rollback; then warn "已回滚旧配置/二进制/unit"; fi
     warn "尝试恢复旧服务 argo-node / argo-node-sub"
     systemctl restart argo-node argo-node-sub >/dev/null 2>&1 || true
   fi
   warn "修复后直接重跑即可"
 }
 trap 'on_install_error $LINENO' ERR
+backup_rollback
 
 # ---------- 系统准备 ----------
 log "安装依赖"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y || { warn "apt update 失败，移除 cloudflared 源后重试"; rm -f /etc/apt/sources.list.d/cloudflared.list; apt-get update -y; }
+if ! apt-get update -y; then
+  if [[ -f /etc/apt/sources.list.d/cloudflared.list ]]; then
+    warn "apt update 失败，临时备份禁用 cloudflared 源后重试"
+    mv /etc/apt/sources.list.d/cloudflared.list /etc/apt/sources.list.d/cloudflared.list.bak-argo
+    if apt-get update -y; then
+      warn "已确认 cloudflared 源导致失败，原文件保留为 cloudflared.list.bak-argo"
+    else
+      mv /etc/apt/sources.list.d/cloudflared.list.bak-argo /etc/apt/sources.list.d/cloudflared.list
+      die "apt update 失败且与 cloudflared 源无关，已恢复该源，请检查其他软件源"
+    fi
+  else
+    die "apt update 失败，请检查软件源"
+  fi
+fi
 apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl qrencode
 
 # ---------- BBR ----------
@@ -1380,7 +1429,13 @@ SYSCTL_EOF
   sysctl -p /etc/sysctl.d/99-argo-node-bbr.conf >/dev/null 2>&1 || true
   log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
 else
-  log "BBR_MODE=off，跳过 BBR"
+  if [[ -f /etc/sysctl.d/99-argo-node-bbr.conf ]]; then
+    rm -f /etc/sysctl.d/99-argo-node-bbr.conf
+    restore_bbr_prev || warn "无 BBR 原始记录，仅删除旧 BBR 配置，不改当前参数"
+    log "BBR_MODE=off，已移除旧 BBR 配置并恢复原始参数"
+  else
+    log "BBR_MODE=off，跳过 BBR"
+  fi
 fi
 
 # ---------- 安装 Xray-core（官方 release） ----------
