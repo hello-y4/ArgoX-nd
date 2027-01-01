@@ -53,17 +53,19 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.14"
+SCRIPT_VERSION="0.3.15"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
 SELF_TEST_SCENARIOS=0
+SELF_TEST_LIFECYCLE=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
     --self-test-warp) SELF_TEST_WARP=1 ;;
     --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
+    --self-test-lifecycle) SELF_TEST_LIFECYCLE=1 ;;
     -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
@@ -605,6 +607,10 @@ RATE_LOCK = threading.Lock()
 def rate_ok(ip):
     now = time.time()
     with RATE_LOCK:
+        # 集中清理过期 IP 记录，防 _hits 无限增长
+        if len(RATE) > 1024:
+            for k in [k for k, v in RATE.items() if not v or v[-1] < now - 60]:
+                del RATE[k]
         q = RATE[ip]
         while q and q[0] < now - 60:
             q.popleft()
@@ -620,18 +626,11 @@ ROUTES = {
 }
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 10  # socket 读取超时，慢连接不长期占名额
     def version_string(self):
         return "nginx"
     def _serve(self, head_only=False):
-        if not SEM.acquire(blocking=False):
-            self.send_response(503)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
-            return
-        try:
-            self._serve_inner(head_only)
-        finally:
-            SEM.release()
+        self._serve_inner(head_only)
     def _serve_inner(self, head_only=False):
         if not rate_ok(self.client_address[0]):
             self.send_response(429)
@@ -671,8 +670,29 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+class BoundedServer(ThreadingHTTPServer):
+    daemon_threads = True
+    def process_request(self, request, client_address):
+        # 线程数受信号量约束：名额满直接关连接，不无限 spawn 线程
+        if not SEM.acquire(blocking=False):
+            try:
+                request.close()
+            except OSError:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            SEM.release()
+            raise
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            SEM.release()
+
 # 只监听 127.0.0.1：经 Tunnel / 分流代理转发，TLS 在 CF 边缘终结
-ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+BoundedServer(("127.0.0.1", PORT), Handler).serve_forever()
 PYEOF
 }
 
@@ -800,6 +820,30 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     >"$TMPDIR_WORK/warp-reg.json" || return 1
   jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
 }
+if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
+  echo "== 生命周期只读检查（不改系统）=="
+  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared; do
+    printf '%-22s enabled=%s active=%s\n' "$svc" \
+      "$(systemctl is-enabled "$svc" 2>/dev/null | head -1)" \
+      "$(systemctl is-active "$svc" 2>/dev/null | head -1)"
+  done
+  echo "BBR 运行参数: congestion=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo ?) qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo ?)"
+  [[ -f /etc/sysctl.d/99-argo-node-bbr.conf ]] && echo "BBR conf 首行: $(head -1 /etc/sysctl.d/99-argo-node-bbr.conf)" || echo "BBR conf: 不存在"
+  for f in /usr/local/argo-node/xray /usr/local/argo-node/geoip.dat /usr/local/argo-node/geosite.dat /etc/argo-node/config.json /etc/argo-node/warp-reg.json; do
+    [[ -e "$f" ]] && echo "存在: $f" || echo "不存在: $f"
+  done
+  id argo-sub >/dev/null 2>&1 && echo "订阅用户 argo-sub: 存在" || echo "订阅用户 argo-sub: 不存在"
+  cat <<'LCEOF'
+== 真机生命周期清单（手动逐项验）==
+1. 首次安装后重启 VPS，确认 argo-node/sub/cloudflared(或quick/dispatch) 状态正确
+2. 保留旧配置重复安装，确认节点可用、出口不变
+3. 安装中人为制造失败（如断网/错 token），检查文件/BBR运行参数/服务active是否恢复
+4. 切换 warp/direct、关订阅、改端口重装，确认计划与实际一致
+5. 卸载后检查 sysctl/服务/unit 只清脚本拥有的，用户同名 BBR conf 还原
+6. 卸载后重装，检查端口、argo-sub 用户、订阅文件权限 640
+LCEOF
+  exit 0
+fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
   _scen_fail=0
@@ -1039,6 +1083,15 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "sub-server.py" "$0" || die "self-test 失败：回滚应含订阅脚本"
   grep -q "dispatch.py" "$0" || die "self-test 失败：回滚应含分流脚本"
   grep -q "尝试恢复该源并验证" "$0" || die "self-test 失败：apt 源应尝试恢复验证"
+  grep -q "sysctl-runtime" "$0" || die "self-test 失败：回滚应恢复 BBR 运行参数"
+  grep -q "is-active" "$0" || die "self-test 失败：回滚应记录服务 active 状态"
+  grep -q "geoip.dat" "$0" || die "self-test 失败：回滚应含 geoip"
+  grep -q "timeout = 10" "$0" || die "self-test 失败：订阅 socket 超时缺失"
+  grep -q "BoundedServer" "$0" || die "self-test 失败：订阅线程应受信号量约束"
+  grep -q "集中清理过期" "$0" || die "self-test 失败：订阅限速记录应清理"
+  grep -q -- "--connect-timeout" "$0" || die "self-test 失败：下载连接超时缺失"
+  grep -q -- "--retry-max-time" "$0" || die "self-test 失败：下载重试总超时缺失"
+  grep -q "SELF_TEST_LIFECYCLE" "$0" || die "self-test 失败：生命周期测试缺失"
   if grep -q "acme[.]sh" "$0"; then die "self-test 失败：本项目不应装 acme"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1513,11 +1566,17 @@ backup_rollback() {
     i=$((i+1))
   done
   : >"$TMPDIR_WORK/rollback/services"
-  local svc state
+  local svc state active
   for svc in "${ROLLBACK_SERVICES[@]}"; do
     state="$(systemctl is-enabled "$svc" 2>/dev/null || echo not-found)"
-    printf '%s\t%s\n' "$svc" "$state" >>"$TMPDIR_WORK/rollback/services"
+    active="$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
+    printf '%s\t%s\t%s\n' "$svc" "$state" "$active" >>"$TMPDIR_WORK/rollback/services"
   done
+  # 系统参数类：BBR 内核运行参数快照（失败时恢复运行态，不只恢复 conf 文件）
+  {
+    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
+    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+  } >"$TMPDIR_WORK/rollback/sysctl-runtime"
   log "完整状态快照已备份到临时目录（失败自动回滚含删新文件/还原权限与服务启用状态，成功自动清理）"
 }
 restore_rollback() {
@@ -1533,20 +1592,34 @@ restore_rollback() {
     fi
   done <"$TMPDIR_WORK/rollback/manifest"
   systemctl daemon-reload >/dev/null 2>&1 || true
+  # 系统参数类：恢复 BBR 内核运行参数
+  if [[ -f "$TMPDIR_WORK/rollback/sysctl-runtime" ]]; then
+    local _cc _qd
+    _cc="$(sed -n 's/^tcp_congestion_control=//p' "$TMPDIR_WORK/rollback/sysctl-runtime" | head -1)"
+    _qd="$(sed -n 's/^default_qdisc=//p' "$TMPDIR_WORK/rollback/sysctl-runtime" | head -1)"
+    [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
+    [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+  fi
   if [[ -f "$TMPDIR_WORK/rollback/services" ]]; then
-    local svc state
-    while IFS=$'\t' read -r svc state; do
+    local svc state active
+    while IFS=$'\t' read -r svc state active; do
       case "$state" in
         enabled|enabled-runtime) systemctl enable "$svc" >/dev/null 2>&1 || true ;;
         disabled) systemctl disable "$svc" >/dev/null 2>&1 || true ;;
         *) : ;; # static/masked/not-found 等不强行改
       esac
+      # 服务状态类：恢复 active 状态（含 cloudflared）
+      if [[ "$active" == active ]]; then
+        systemctl restart "$svc" >/dev/null 2>&1 || true
+      elif [[ "$active" == inactive || "$active" == failed ]]; then
+        systemctl stop "$svc" >/dev/null 2>&1 || true
+      fi
     done <"$TMPDIR_WORK/rollback/services"
   fi
 }
 on_install_error() {
   warn "脚本在第 $1 行出错，已停止"
-  if restore_rollback; then warn "已回滚完整状态快照（文件/权限/服务启用状态）"; fi
+  if restore_rollback; then warn "已回滚完整状态快照（文件/权限/服务 enabled+active/BBR 运行参数）"; fi
   if [[ "${EXISTING:-0}" == 1 ]]; then
     warn "尝试恢复旧服务 argo-node / argo-node-sub"
     systemctl restart argo-node argo-node-sub >/dev/null 2>&1 || true
@@ -1607,19 +1680,19 @@ fi
 
 # ---------- 安装 Xray-core（官方 release） ----------
 if [[ "$XRAY_VERSION" == latest ]]; then
-  XRAY_VERSION="$(curl -fsSL --max-time 15 https://api.github.com/repos/XTLS/Xray-core/releases/latest \
+  XRAY_VERSION="$(curl -fsSL --connect-timeout 10 --max-time 30 https://api.github.com/repos/XTLS/Xray-core/releases/latest \
     | grep -o '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -1 | cut -d'"' -f4 || true)"
   if [[ -z "$XRAY_VERSION" ]]; then
-    XRAY_VERSION="$(curl -fsSI --max-time 15 https://github.com/XTLS/Xray-core/releases/latest \
+    XRAY_VERSION="$(curl -fsSI --connect-timeout 10 --max-time 30 https://github.com/XTLS/Xray-core/releases/latest \
       | grep -i '^location:' | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   fi
   [[ -n "$XRAY_VERSION" ]] || die "获取 Xray-core 最新版本失败"
 fi
 log "安装 Xray-core $XRAY_VERSION ($XRAY_ARCH)"
 _xray_pkg="Xray-linux-$XRAY_ARCH.zip"
-curl -fL --retry 3 -o "$TMPDIR_WORK/xray.zip" \
+curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/xray.zip" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg"
-curl -fsSL --retry 3 --max-time 15 -o "$TMPDIR_WORK/xray.zip.dgst" \
+curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -o "$TMPDIR_WORK/xray.zip.dgst" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg.dgst" \
   || die "Xray 校验文件下载失败，已停止安装"
 _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zip.dgst" | grep -oiE '[a-f0-9]{64}' | head -1 || true)"
@@ -1636,7 +1709,7 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
 for _dat in geoip.dat geosite.dat; do
-  curl -fL --retry 3 -o "$INSTALL_DIR/$_dat" \
+  curl -fL --connect-timeout 15 --max-time 180 --retry 3 --retry-max-time 400 -o "$INSTALL_DIR/$_dat" \
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat" \
     || die "下载 $_dat 失败"
 done
@@ -1708,7 +1781,7 @@ log "argo-node 已启动（$NODE_DESC）"
 install_cloudflared() {
   command -v cloudflared >/dev/null && return 0
   log "安装 cloudflared"
-  curl -fL --retry 3 -o "$TMPDIR_WORK/cloudflared.deb" \
+  curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/cloudflared.deb" \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH.deb" \
     || die "cloudflared 下载失败"
   dpkg -i "$TMPDIR_WORK/cloudflared.deb" >/dev/null 2>&1 \
