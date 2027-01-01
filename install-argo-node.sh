@@ -51,13 +51,15 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.8"
+SCRIPT_VERSION="0.3.9"
 DRY_RUN=0
 SELF_TEST=0
+SELF_TEST_WARP=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
+    --self-test-warp) SELF_TEST_WARP=1 ;;
     -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
@@ -73,7 +75,6 @@ cleanup_residuals() {
   [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
   rm -f /tmp/install-argo-node.sh
   find /root /tmp -maxdepth 1 -type f \( -name '*.sh.[0-9]*' -o -name '*.tar.gz.[0-9]*' -o -name '*.zip.[0-9]*' -o -name '*.deb.[0-9]*' \) -delete 2>/dev/null || true
-  rm -rf /root/xray-node-backup-* /root/argo-node-backup-*
   log "已清理残余临时/备份文件"
 }
 
@@ -151,7 +152,7 @@ build_geodata_config() {
 # 由 WARP 注册结果 JSON 生成 warp-masque 出站（$1=注册结果文件）
 build_warp_outbound() {
   jq '
-    (.endpoint // "162.159.198.2") as $ep
+    (env.WARP_ENDPOINT // .endpoint // "162.159.198.2") as $ep
     | {
         tag: "warp-masque", protocol: "masque",
         settings: {address: $ep, port: 443,
@@ -377,7 +378,6 @@ dns:
     - captive.apple.com
     - www.msftconnecttest.com
     - dns.msftncsi.com
-    - "+.xmwav.net"
 
   # DNS 引导解析：必须使用 IP，避免 DoH 域名自身出现解析循环
   default-nameserver:
@@ -477,17 +477,14 @@ rules:
   - AND,((NETWORK,TCP),(DST-PORT,5349)),REJECT
 
   # 指定域名直连
-  - DOMAIN-SUFFIX,xmwav.net,DIRECT
   - DOMAIN-SUFFIX,apple.com,DIRECT
   - DOMAIN-SUFFIX,microsoft.com,DIRECT
-  - DOMAIN-SUFFIX,dnshe.com,DIRECT
   
   # 避免被国内规则集误判直连
   - DOMAIN-SUFFIX,browserleaks.com,🚀 节点选择
   
 
   # 国内域名 / 国内 IP 直连
-  - GEOSITE,private,DIRECT
   - GEOSITE,cn,DIRECT
   - GEOSITE,geolocation-cn,DIRECT
   - GEOSITE,category-ai-cn,DIRECT
@@ -593,6 +590,8 @@ ROUTES = {
 }
 
 class Handler(BaseHTTPRequestHandler):
+    def version_string(self):
+        return "nginx"
     def _serve(self, head_only=False):
         route = ROUTES.get(self.path.split("?", 1)[0])
         if route is None:
@@ -702,6 +701,67 @@ while True:
 DISPATCH_EOF
 }
 
+register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
+  local base="https://api.cloudflareclient.com/v0a4471"
+  local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
+  host_name="$(hostname)"
+  # 注册先要一个 WireGuard 公钥占位（enroll MASQUE 密钥时会替换它）
+  openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
+  wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
+    | tail -c 32 | base64 -w0)"
+  [[ -n "$wg_pub" ]] || return 1
+  jq -n --arg key "$wg_pub" --arg name "$host_name" \
+    --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
+    '{key:$key, tos:$tos, type:"PC", model:"argo-node", name:$name}' \
+    >"$TMPDIR_WORK/warp-reg-body.json"
+  curl -fsS --max-time 20 -X POST "$base/reg" \
+    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
+    -H "Content-Type: application/json" \
+    --data @"$TMPDIR_WORK/warp-reg-body.json" \
+    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
+  reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
+  reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
+  [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
+  # enroll ECDSA P-256 密钥
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+    -out "$TMPDIR_WORK/masque-key.pem" >/dev/null 2>&1 || return 1
+  local pub_der_b64
+  pub_der_b64="$(openssl pkey -in "$TMPDIR_WORK/masque-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)"
+  [[ -n "$pub_der_b64" ]] || return 1
+  jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
+    '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
+    >"$TMPDIR_WORK/warp-enroll-body.json"
+  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
+    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
+    -H "Content-Type: application/json" \
+    -H "Authorization: Bearer $reg_token" \
+    --data @"$TMPDIR_WORK/warp-enroll-body.json" \
+    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
+  jq -n \
+    --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
+    --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
+    ($r[0].config) as $c
+    | {privateKey: $priv,
+       publicKey: $c.peers[0].public_key,
+       address: ([$c.interface.addresses.v4, $c.interface.addresses.v6]
+                 | map(select(. != null and . != ""))),
+       endpoint: (($c.peers[0].endpoint.v4 // "162.159.198.2")
+                  | sub(":[0-9]+$"; ""))}' \
+    >"$TMPDIR_WORK/warp-reg.json" || return 1
+  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
+}
+if [[ "$SELF_TEST_WARP" == 1 ]]; then
+  command -v jq >/dev/null || die "--self-test-warp 需要 jq"
+  TMPDIR_WORK="$(mktemp -d)"
+  trap 'rm -rf "$TMPDIR_WORK"' EXIT
+  if register_warp_masque; then
+    build_warp_outbound "$TMPDIR_WORK/warp-reg.json" | jq -e '.tag == "warp-masque" and .settings.address' >/dev/null \
+      || die "WARP 注册成功但出站生成失败"
+    log "WARP MASQUE 真实注册测试通过（测试设备未保存）"
+    exit 0
+  fi
+  die "WARP MASQUE 真实注册测试失败"
+fi
 if [[ "$SELF_TEST" == 1 ]]; then
   command -v jq >/dev/null || die "self-test 需要 jq"
   CLIENT_UUID="00000000-0000-4000-8000-000000000000"
@@ -787,6 +847,35 @@ if [[ "$SELF_TEST" == 1 ]]; then
     build_dispatch_py >"$_sub_tmp"
     python3 -m py_compile "$_sub_tmp" || die "self-test 失败：分流代理 python 语法"
     rm -f "$_sub_tmp"
+  fi
+  NEED_WS=1 NEED_XHTTP=1
+  _yaml_tmp="$(mktemp)"
+  build_clash_yaml >"$_yaml_tmp"
+  if python3 -c 'import yaml' 2>/dev/null; then
+    python3 -c 'import yaml,sys; d=yaml.safe_load(open(sys.argv[1])); assert d["proxies"] and d["rules"]' "$_yaml_tmp" \
+      || { rm -f "$_yaml_tmp"; die "self-test 失败：Clash YAML 解析"; }
+    log "self-test Clash YAML 解析通过"
+  else
+    warn "self-test 无 PyYAML，跳过 YAML 解析"
+  fi
+  _mihomo_bin="$(command -v mihomo || command -v clash-meta || command -v clash || true)"
+  if [[ -n "$_mihomo_bin" ]]; then
+    "$_mihomo_bin" -t -f "$_yaml_tmp" >/dev/null 2>&1 \
+      || { rm -f "$_yaml_tmp"; die "self-test 失败：Mihomo 配置校验"; }
+    log "self-test Mihomo 配置校验通过"
+  fi
+  rm -f "$_yaml_tmp"
+  _xray_bin=""
+  [[ -x /usr/local/argo-node/xray ]] && _xray_bin=/usr/local/argo-node/xray
+  [[ -z "$_xray_bin" ]] && _xray_bin="$(command -v xray || true)"
+  if [[ -n "$_xray_bin" ]]; then
+    _cfg_tmp="$(mktemp)"
+    build_xray_config "" >"$_cfg_tmp"
+    "$_xray_bin" run -test -config "$_cfg_tmp" >/dev/null 2>&1 || { rm -f "$_cfg_tmp"; die "self-test 失败：Xray 内核拒绝配置"; }
+    rm -f "$_cfg_tmp"
+    log "self-test 内核校验通过（$_xray_bin）"
+  else
+    warn "self-test 未找到 Xray 二进制，跳过内核校验（正式安装时会校验）"
   fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
@@ -1231,55 +1320,6 @@ CLIENT_UUID="$("$INSTALL_DIR/xray" uuid)"
 EXIT_TAG="direct"
 WARP_OUTBOUND_FILE=""
 WARP_FAIL=""
-register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
-  local base="https://api.cloudflareclient.com/v0a4471"
-  local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
-  host_name="$(hostname)"
-  # 注册先要一个 WireGuard 公钥占位（enroll MASQUE 密钥时会替换它）
-  openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
-  wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
-    | tail -c 32 | base64 -w0)"
-  [[ -n "$wg_pub" ]] || return 1
-  jq -n --arg key "$wg_pub" --arg name "$host_name" \
-    --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
-    '{key:$key, tos:$tos, type:"PC", model:"argo-node", name:$name}' \
-    >"$TMPDIR_WORK/warp-reg-body.json"
-  curl -fsS --max-time 20 -X POST "$base/reg" \
-    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
-    -H "Content-Type: application/json" \
-    --data @"$TMPDIR_WORK/warp-reg-body.json" \
-    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
-  reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
-  reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
-  [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
-  # enroll ECDSA P-256 密钥
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
-    -out "$TMPDIR_WORK/masque-key.pem" >/dev/null 2>&1 || return 1
-  local pub_der_b64
-  pub_der_b64="$(openssl pkey -in "$TMPDIR_WORK/masque-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)"
-  [[ -n "$pub_der_b64" ]] || return 1
-  jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
-    '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
-    >"$TMPDIR_WORK/warp-enroll-body.json"
-  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
-    -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
-    -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $reg_token" \
-    --data @"$TMPDIR_WORK/warp-enroll-body.json" \
-    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
-  jq -n \
-    --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
-    --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
-    ($r[0].config) as $c
-    | {privateKey: $priv,
-       publicKey: $c.peers[0].public_key,
-       address: ([$c.interface.addresses.v4, $c.interface.addresses.v6]
-                 | map(select(. != null and . != ""))),
-       endpoint: (($c.peers[0].endpoint.v4 // "162.159.198.2")
-                  | sub(":[0-9]+$"; ""))}' \
-    >"$TMPDIR_WORK/warp-reg.json" || return 1
-  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
-}
 if [[ "$WARP_MODE" == warp-masque ]]; then
 if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && jq -e '.publicKey and (.address | length > 0)' "$CONFIG_DIR/warp-reg.json" >/dev/null 2>&1; then
   cp -a "$CONFIG_DIR/warp-reg.json" "$TMPDIR_WORK/warp-reg.json"
