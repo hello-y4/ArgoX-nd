@@ -17,6 +17,7 @@
 #   sudo bash install-argo-node.sh            # 交互输入
 #   sudo bash install-argo-node.sh --dry-run  # 只打印计划
 #   bash install-argo-node.sh --self-test     # 本地自检（需 jq）
+#   bash install-argo-node.sh --self-test-scenarios  # dry-run 矩阵 + 订阅本地实测
 #
 # 环境变量：
 #   CF_PROTOCOL   cloudflared 协议 quic | http2，默认 http2
@@ -52,15 +53,17 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.12"
+SCRIPT_VERSION="0.3.13"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
+SELF_TEST_SCENARIOS=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --self-test) SELF_TEST=1 ;;
     --self-test-warp) SELF_TEST_WARP=1 ;;
+    --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
     -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
@@ -577,6 +580,16 @@ detect_existing_tunnel_id() {
     | grep -oiE "(tunnelID|Tunnel ID)[= :]+$uuid_re" | grep -oiE "$uuid_re" | tail -1 || true
 }
 
+# 订阅服务专用低权限系统用户（无证书文件，只需组读订阅文件）
+ensure_sub_user() {
+  getent group argo-sub >/dev/null || groupadd --system argo-sub
+  if ! id -u argo-sub >/dev/null 2>&1; then
+    local _shell=/usr/sbin/nologin
+    [[ -x "$_shell" ]] || _shell=/bin/false
+    useradd --system --gid argo-sub --no-create-home --shell "$_shell" argo-sub
+  fi
+}
+
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
@@ -787,6 +800,85 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     >"$TMPDIR_WORK/warp-reg.json" || return 1
   jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
 }
+if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
+  command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
+  _scen_fail=0
+  _scen_case() { # $1=名称 $2..=期望子串；环境由调用方 export
+    local _name="$1"; shift
+    local _out
+    _out="$(ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || {
+      warn "场景 $_name dry-run 失败"; printf '%s\n' "$_out" | tail -5 >&2; _scen_fail=1; return; }
+    local _want
+    for _want in "$@"; do
+      grep -qF "$_want" <<<"$_out" || { warn "场景 $_name 计划缺: $_want"; _scen_fail=1; }
+    done
+    log "场景 $_name dry-run 计划断言完成"
+  }
+  export DOMAIN=node.example.com CF_PROTOCOL=http2 WS_PORT=21001 XHTTP_PORT=21002 \
+    SUB_PORT=21003 DISPATCH_PORT=21000 WS_PATH=wsscen XHTTP_PATH=xhttpscen \
+    SUB_PATH=subscen CLASH_SUB_PATH=subscen-clash ROUTING_MODE=full
+  unset CF_API_TOKEN TUNNEL_TOKEN || true
+  TUNNEL_MODE=fixed NODE_MODE=ws WARP_MODE=warp-masque SUB_MODE=on \
+    _scen_case "ws/fixed/warp/sub-on" "VLESS+WS 本地 21001" "warp-masque" "短链本地 21003"
+  TUNNEL_MODE=fixed NODE_MODE=xhttp WARP_MODE=direct SUB_MODE=off \
+    _scen_case "xhttp/fixed/direct/sub-off" "VLESS+XHTTP 本地 21002" "VPS 直连" "不开启短链"
+  TUNNEL_MODE=quick NODE_MODE=both WARP_MODE=warp-masque SUB_MODE=on \
+    _scen_case "both/quick/warp/sub-on" "VLESS+WS" "VLESS+XHTTP" "临时隧道" "短链本地 21003"
+  TUNNEL_MODE=fixed NODE_MODE=both WARP_MODE=direct SUB_MODE=on \
+    _scen_case "both/fixed/direct/sub-on" "VLESS+WS" "VLESS+XHTTP" "VPS 直连" "短链本地 21003"
+  TUNNEL_MODE=quick NODE_MODE=ws WARP_MODE=direct SUB_MODE=off \
+    _scen_case "ws/quick/direct/sub-off" "VLESS+WS 本地 21001" "临时隧道" "不开启短链"
+  TUNNEL_MODE=quick NODE_MODE=xhttp WARP_MODE=warp-masque SUB_MODE=off \
+    _scen_case "xhttp/quick/warp/sub-off" "VLESS+XHTTP 本地 21002" "warp-masque" "不开启短链"
+  # 订阅服务本地实测 200/404/429
+  _scen_tmp="$(mktemp -d)"
+  build_sub_server_py >"$_scen_tmp/sub-server.py"
+  printf 'scen-sub-body' >"$_scen_tmp/sub.txt"
+  printf 'scen-clash-body' >"$_scen_tmp/clash.yaml"
+  if python3 - "$_scen_tmp" <<'PYEOF'
+import os, socket, subprocess, sys, time, urllib.request, urllib.error
+tmp = sys.argv[1]
+s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+env = dict(os.environ, SUB_PORT=str(port), SUB_PATH="subscen",
+           CLASH_SUB_PATH="subscen-clash",
+           SUB_FILE=tmp + "/sub.txt", CLASH_SERVE_FILE=tmp + "/clash.yaml")
+proc = subprocess.Popen([sys.executable, tmp + "/sub-server.py"], env=env)
+def code(path):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+try:
+    for _ in range(50):
+        try:
+            c, body = code("/subscen"); break
+        except Exception:
+            time.sleep(0.1)
+    assert c == 200 and body == b"scen-sub-body", (c, body)
+    c, _ = code("/nope"); assert c == 404, c
+    seen429 = False
+    for _ in range(70):
+        c, _ = code("/subscen")
+        if c == 429:
+            seen429 = True; break
+    assert seen429, "no 429 within 70 requests"
+    print("sub local 200/404/429 ok")
+finally:
+    proc.terminate()
+    try: proc.wait(timeout=5)
+    except Exception: proc.kill()
+PYEOF
+  then
+    log "场景订阅本地实测通过（200/404/429）"
+  else
+    warn "场景订阅本地实测失败"; _scen_fail=1
+  fi
+  rm -rf "$_scen_tmp"
+  [[ "$_scen_fail" == 0 ]] || die "场景测试有失败项（见上方）"
+  log "场景测试通过：dry-run 矩阵 6 组 + 订阅 200/404/429。真机项未覆盖：首次/重复安装、端口变更、关订阅、warp/direct 切换、卸载后重装、Tunnel 真实连通"
+  exit 0
+fi
 if [[ "$SELF_TEST_WARP" == 1 ]]; then
   command -v jq >/dev/null || die "--self-test-warp 需要 jq"
   TMPDIR_WORK="$(mktemp -d)"
@@ -935,6 +1027,12 @@ if [[ "$SELF_TEST" == 1 ]]; then
   if grep -q "rm -f /etc/apt/sources.list.d/cloudflare[d]" "$0"; then die "self-test 失败：不应直接删除 cloudflared 源"; fi
   grep -q "restore_bbr_prev" "$0" || die "self-test 失败：BBR 恢复逻辑缺失"
   grep -q 'A-Za-z0-9/_-' "$0" || die "self-test 失败：路径字符集校验缺失"
+  grep -q "ensure_sub_user" "$0" || die "self-test 失败：订阅低权限用户缺失"
+  grep -q "User=[a]rgo-sub" "$0" || die "self-test 失败：订阅 unit 应降权运行"
+  grep -q "Group=[a]rgo-sub" "$0" || die "self-test 失败：订阅 unit 组缺失"
+  grep -q "chmod 640" "$0" || die "self-test 失败：订阅文件组读权限缺失"
+  grep -q "SELF_TEST_SCENARIOS" "$0" || die "self-test 失败：场景测试缺失"
+  if grep -q "acme[.]sh" "$0"; then die "self-test 失败：本项目不应装 acme"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1803,9 +1901,12 @@ chmod 600 "$CLASH_FILE"
 # ---------- 订阅短链服务（本地监听，经 Tunnel 路由暴露） ----------
 SUB_V2RAYN_URL=""; SUB_CLASH_URL=""; SUB_SUMMARY=""
 if [[ "$SUB_MODE" == on ]]; then
+  ensure_sub_user
   printf '%s' "$LINKS_BLOCK" | base64 -w0 >"$CONFIG_DIR/sub.txt"
   cp "$CLASH_FILE" "$CONFIG_DIR/clash.yaml"
-  chmod 600 "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
+  chgrp argo-sub "$CONFIG_DIR" "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
+  chmod 750 "$CONFIG_DIR"
+  chmod 640 "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
   build_sub_server_py >"$INSTALL_DIR/sub-server.py"
   chmod 755 "$INSTALL_DIR/sub-server.py"
   umask 077
@@ -1816,7 +1917,8 @@ CLASH_SUB_PATH=$CLASH_SUB_PATH
 SUB_FILE=$CONFIG_DIR/sub.txt
 CLASH_SERVE_FILE=$CONFIG_DIR/clash.yaml
 EOF
-  chmod 600 "$CONFIG_DIR/sub.env"
+  chgrp argo-sub "$CONFIG_DIR/sub.env"
+  chmod 640 "$CONFIG_DIR/sub.env"
   cat >/etc/systemd/system/argo-node-sub.service <<EOF
 [Unit]
 Description=Argo Node Subscription Short Links
@@ -1824,13 +1926,15 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
+User=argo-sub
+Group=argo-sub
 EnvironmentFile=$CONFIG_DIR/sub.env
 ExecStart=/usr/bin/python3 $INSTALL_DIR/sub-server.py
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+ReadOnlyPaths=$CONFIG_DIR $INSTALL_DIR
 Restart=on-failure
 RestartSec=5
 
