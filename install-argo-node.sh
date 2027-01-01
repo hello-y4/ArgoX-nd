@@ -39,6 +39,7 @@
 #   ROUTING_MODE  full | none，默认 full
 #   XRAY_VERSION  默认 latest，可填 v26.12.22
 #   SUB_MODE      订阅短链服务 on | off，默认 on
+#   BBR_MODE      BBR on | off，默认 on
 #   SUB_PORT      订阅本地端口，默认 10003
 #   SUB_PATH      v2rayN 短链路径（自定义 / 回车随机 16 位）
 #   CLASH_SUB_PATH Clash 短链路径（自定义 / 回车默认 <SUB_PATH>-clash）
@@ -51,7 +52,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.10"
+SCRIPT_VERSION="0.3.11"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -579,8 +580,25 @@ detect_existing_tunnel_id() {
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
-import os
+import os, threading, time
+from collections import defaultdict, deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MAX_BODY = 5 * 1024 * 1024
+SEM = threading.BoundedSemaphore(32)
+RATE = defaultdict(deque)
+RATE_LOCK = threading.Lock()
+
+def rate_ok(ip):
+    now = time.time()
+    with RATE_LOCK:
+        q = RATE[ip]
+        while q and q[0] < now - 60:
+            q.popleft()
+        if len(q) >= 60:
+            return False
+        q.append(now)
+        return True
 
 PORT = int(os.environ["SUB_PORT"])
 ROUTES = {
@@ -592,6 +610,21 @@ class Handler(BaseHTTPRequestHandler):
     def version_string(self):
         return "nginx"
     def _serve(self, head_only=False):
+        if not SEM.acquire(blocking=False):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            self._serve_inner(head_only)
+        finally:
+            SEM.release()
+    def _serve_inner(self, head_only=False):
+        if not rate_ok(self.client_address[0]):
+            self.send_response(429)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         route = ROUTES.get(self.path.split("?", 1)[0])
         if route is None:
             self.send_response(404)
@@ -599,8 +632,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         try:
+            if os.path.getsize(route[0]) > MAX_BODY:
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             with open(route[0], "rb") as f:
-                body = f.read()
+                body = f.read(MAX_BODY)
         except OSError:
             self.send_response(500)
             self.send_header("Content-Length", "0")
@@ -883,6 +921,14 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "bbr-prev.txt" "$0" || die "self-test 失败：BBR 记录文件缺失"
   grep -q "on_install_error" "$0" || die "self-test 失败：失败恢复逻辑缺失"
   if grep -q "ufw allo[w]" "$0"; then die "self-test 失败：Tunnel 模式不应放行防火墙"; fi
+  grep -q 'BBR_MODE="${BBR_MODE:-on}"' "$0" || die "self-test 失败：BBR_MODE 应尊重用户 off"
+  grep -q "old_own_ports" "$0" || die "self-test 失败：端口预检应排除旧安装端口"
+  grep -q "BoundedSemaphore(32)" "$0" || die "self-test 失败：订阅并发限制缺失"
+  grep -q "rate_ok" "$0" || die "self-test 失败：订阅限速缺失"
+  grep -q "MAX_BODY = 5" "$0" || die "self-test 失败：订阅响应上限缺失"
+  grep -q "ProtectSystem=strict" "$0" || die "self-test 失败：订阅 unit 沙箱缺失"
+  grep -q "os-release" "$0" || die "self-test 失败：发行版检测缺失"
+  grep -q "订阅本机验证非 200" "$0" || die "self-test 失败：装完订阅验证缺失"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1130,8 +1176,23 @@ NEED_WS=0; [[ "$NODE_MODE" == both || "$NODE_MODE" == ws ]] && NEED_WS=1
 NEED_XHTTP=0; [[ "$NODE_MODE" == both || "$NODE_MODE" == xhttp ]] && NEED_XHTTP=1
 
 # ---------- 端口检查与询问 ----------
-port_in_use() { # $1=端口（TCP，只查 127.0.0.1）
-  [[ -x "$INSTALL_DIR/xray" ]] && return 1
+old_own_ports() { # 旧安装自己的本地端口（config inbounds + 订阅 env）
+  if [[ -f "$CONFIG_DIR/config.json" ]] && command -v python3 >/dev/null; then
+    python3 - "$CONFIG_DIR/config.json" <<'PYEOF' 2>/dev/null || true
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1]))
+    for ib in cfg.get("inbounds", []):
+        print(ib["port"])
+except Exception:
+    pass
+PYEOF
+  fi
+  [[ -f "$CONFIG_DIR/sub.env" ]] && sed -n 's/^SUB_PORT=//p' "$CONFIG_DIR/sub.env"
+  return 0
+}
+port_in_use() { # $1=端口（TCP，只查 127.0.0.1；旧安装自己的端口不算冲突）
+  if old_own_ports | grep -qx "$1"; then return 1; fi
   command -v python3 >/dev/null || return 1
   python3 - "$1" <<'PYEOF' 2>/dev/null
 import socket, sys
@@ -1263,6 +1324,13 @@ fi
 # ---------- 预检 ----------
 [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
 command -v apt-get >/dev/null || die "本脚本只支持 Debian/Ubuntu（apt）"
+_os_id="$(sed -n 's/^ID=//p' /etc/os-release 2>/dev/null | tr -d '"' | head -1)"
+case "$_os_id" in
+  debian|ubuntu) ;;
+  *) warn "未识别的发行版 ID=${_os_id:-未知}，脚本按 Debian/Ubuntu 继续" ;;
+esac
+command -v systemctl >/dev/null || die "需要 systemd（systemctl 不存在）"
+[[ -d /run/systemd/system ]] || warn "未检测到 systemd 正在运行，服务注册可能失败"
 case "$(uname -m)" in
   x86_64) XRAY_ARCH="64"; CF_ARCH="amd64" ;;
   aarch64) XRAY_ARCH="arm64-v8a"; CF_ARCH="arm64" ;;
@@ -1301,13 +1369,19 @@ apt-get update -y || { warn "apt update 失败，移除 cloudflared 源后重试
 apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl qrencode
 
 # ---------- BBR ----------
-backup_bbr_prev
-cat >/etc/sysctl.d/99-argo-node-bbr.conf <<'SYSCTL_EOF'
+BBR_MODE="${BBR_MODE:-on}"
+case "$BBR_MODE" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
+if [[ "$BBR_MODE" == on ]]; then
+  backup_bbr_prev
+  cat >/etc/sysctl.d/99-argo-node-bbr.conf <<'SYSCTL_EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-sysctl -p /etc/sysctl.d/99-argo-node-bbr.conf >/dev/null 2>&1 || true
-log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+  sysctl -p /etc/sysctl.d/99-argo-node-bbr.conf >/dev/null 2>&1 || true
+  log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+else
+  log "BBR_MODE=off，跳过 BBR"
+fi
 
 # ---------- 安装 Xray-core（官方 release） ----------
 if [[ "$XRAY_VERSION" == latest ]]; then
@@ -1698,6 +1772,10 @@ Type=simple
 User=root
 EnvironmentFile=$CONFIG_DIR/sub.env
 ExecStart=/usr/bin/python3 $INSTALL_DIR/sub-server.py
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 Restart=on-failure
 RestartSec=5
 
@@ -1741,6 +1819,11 @@ if [[ "$NEED_XHTTP" == 1 ]]; then
     || SELF_CHECK="$SELF_CHECK；XHTTP 本地 $XHTTP_PORT 未监听"
 fi
 log "自检：$SELF_CHECK"
+case "$SELF_CHECK" in *未监听*) warn "装完自检有端口未监听，查 journalctl -u argo-node" ;; esac
+if [[ "$SUB_MODE" == on ]]; then
+  _sub_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$SUB_PORT/$SUB_PATH" || true)"
+  [[ "$_sub_code" == 200 ]] || warn "订阅本机验证非 200（$_sub_code），查 journalctl -u argo-node-sub"
+fi
 
 # Tunnel 路由清单（面板公共主机名，靠路径分流到不同本地端口）
 ROUTES_BLOCK=""
