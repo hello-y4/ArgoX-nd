@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.16"
+SCRIPT_VERSION="0.3.17"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -605,13 +605,16 @@ SEM = threading.BoundedSemaphore(32)
 RATE = defaultdict(deque)
 RATE_LOCK = threading.Lock()
 
+MAX_RATE_IPS = 4096
 def rate_ok(ip):
-    now = time.time()
+    now = time.monotonic()
     with RATE_LOCK:
-        # 集中清理过期 IP 记录，防 _hits 无限增长
+        # 集中清理过期 IP 记录，防 _hits 无限增长；上限 4096，清理后仍超限拒绝新 IP
         if len(RATE) > 1024:
             for k in [k for k, v in RATE.items() if not v or v[-1] < now - 60]:
                 del RATE[k]
+        if ip not in RATE and len(RATE) >= MAX_RATE_IPS:
+            return False
         q = RATE[ip]
         while q and q[0] < now - 60:
             q.popleft()
@@ -881,7 +884,8 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   build_sub_server_py >"$_scen_tmp/sub-server.py"
   printf 'scen-sub-body' >"$_scen_tmp/sub.txt"
   printf 'scen-clash-body' >"$_scen_tmp/clash.yaml"
-  if python3 - "$_scen_tmp" <<'PYEOF'
+  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout 12)
+  if "${_scen_timeout[@]}" python3 - "$_scen_tmp" <<'PYEOF'
 import os, socket, subprocess, sys, time, urllib.request, urllib.error
 tmp = sys.argv[1]
 s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
@@ -913,7 +917,8 @@ try:
 finally:
     proc.terminate()
     try: proc.wait(timeout=5)
-    except Exception: proc.kill()
+    except Exception:
+        proc.kill(); proc.wait()
 PYEOF
   then
     log "场景订阅本地实测通过（200/404/429）"
@@ -1090,6 +1095,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   grep -q "geoip.dat" "$0" || die "self-test 失败：回滚应含 geoip"
   grep -q "timeout = 10" "$0" || die "self-test 失败：订阅 socket 超时缺失"
   grep -q "BoundedServer" "$0" || die "self-test 失败：订阅线程应受信号量约束"
+  grep -q "MAX_RATE_IPS = 4096" "$0" || die "self-test 失败：订阅限流应有 IP 上限"
   grep -q "len(RATE) > 1024" "$0" || die "self-test 失败：订阅限速记录应清理"
   grep -q -- "--connect-timeout" "$0" || die "self-test 失败：下载连接超时缺失"
   grep -q -- "--retry-max-time" "$0" || die "self-test 失败：下载重试总超时缺失"
@@ -1628,9 +1634,15 @@ restore_rollback() {
     local svc state active
     while IFS=$'\t' read -r svc state active; do
       case "$state" in
-        enabled|enabled-runtime) systemctl enable "$svc" >/dev/null 2>&1 || true ;;
+        enabled) systemctl enable "$svc" >/dev/null 2>&1 || true ;;
+        enabled-runtime) systemctl enable --runtime "$svc" >/dev/null 2>&1 || true ;;
         disabled) systemctl disable "$svc" >/dev/null 2>&1 || true ;;
-        *) : ;; # static/masked/not-found 等不强行改
+        masked) systemctl mask "$svc" >/dev/null 2>&1 || true ;;
+        masked-runtime) systemctl mask --runtime "$svc" >/dev/null 2>&1 || true ;;
+        linked|linked-runtime) systemctl disable "$svc" >/dev/null 2>&1 || true ;; # 原为链接启用，恢复链接态近似
+        not-found) systemctl disable "$svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$svc.service" ;; # 原不存在，清残留启用链接
+        static|indirect|generated|transient|bad) : ;; # 无启用链接可恢复
+        *) : ;;
       esac
       # 服务状态类：恢复 active 状态（含 cloudflared）
       if [[ "$active" == active ]]; then
@@ -1733,9 +1745,11 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
 for _dat in geoip.dat geosite.dat; do
-  curl -fL --connect-timeout 15 --max-time 180 --retry 3 --retry-max-time 400 -o "$INSTALL_DIR/$_dat" \
+  curl -fL --connect-timeout 15 --max-time 180 --retry 3 --retry-max-time 400 -o "$TMPDIR_WORK/$_dat" \
     "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat" \
     || die "下载 $_dat 失败"
+  [[ -s "$TMPDIR_WORK/$_dat" ]] || die "下载 $_dat 为空文件，已停止"
+  install -m 644 "$TMPDIR_WORK/$_dat" "$INSTALL_DIR/$_dat.tmp" && mv -f "$INSTALL_DIR/$_dat.tmp" "$INSTALL_DIR/$_dat"
 done
 
 # ---------- 生成凭据 ----------
