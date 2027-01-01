@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.17"
+SCRIPT_VERSION="0.3.18"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -687,7 +687,12 @@ class BoundedServer(ThreadingHTTPServer):
         try:
             super().process_request(request, client_address)
         except Exception:
+            # 线程创建失败时 process_request_thread 不会运行，必须在此释放名额并关 socket
             SEM.release()
+            try:
+                request.close()
+            except OSError:
+                pass
             raise
     def process_request_thread(self, request, client_address):
         try:
@@ -789,7 +794,8 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     --arg tos "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" \
     '{key:$key, tos:$tos, type:"PC", model:"argo-node", name:$name}' \
     >"$TMPDIR_WORK/warp-reg-body.json"
-  curl -fsS --max-time 20 -X POST "$base/reg" \
+  # 注册 POST 不自动重试：超时时服务端可能已建设备记录，重试会重复注册
+  curl -fsS --connect-timeout 10 --max-time 20 -X POST "$base/reg" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     --data @"$TMPDIR_WORK/warp-reg-body.json" \
@@ -806,7 +812,8 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
     '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
     >"$TMPDIR_WORK/warp-enroll-body.json"
-  curl -fsS --max-time 20 -X PATCH "$base/reg/$reg_id" \
+  # enroll PATCH 同样不自动重试，失败回退直连，重跑复用/重注册
+  curl -fsS --connect-timeout 10 --max-time 20 -X PATCH "$base/reg/$reg_id" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     -H "Authorization: Bearer $reg_token" \
@@ -852,10 +859,14 @@ fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
   _scen_fail=0
+  _scen_tmp=""
+  _scen_cleanup() { [[ -n "${_scen_tmp:-}" && -d "$_scen_tmp" ]] && rm -rf "$_scen_tmp"; }
+  trap _scen_cleanup EXIT INT TERM
   _scen_case() { # $1=名称 $2..=期望子串；环境由调用方 export
     local _name="$1"; shift
     local _out
-    _out="$(ASSUME_YES=1 bash "$0" --dry-run </dev/null 2>&1)" || {
+    _scen_to=(); command -v timeout >/dev/null && _scen_to=(timeout 12)
+    _out="$(ASSUME_YES=1 "${_scen_to[@]}" bash "$0" --dry-run </dev/null 2>&1)" || {
       warn "场景 $_name dry-run 失败"; printf '%s\n' "$_out" | tail -5 >&2; _scen_fail=1; return; }
     local _want
     for _want in "$@"; do
@@ -925,7 +936,7 @@ PYEOF
   else
     warn "场景订阅本地实测失败"; _scen_fail=1
   fi
-  rm -rf "$_scen_tmp"
+  _scen_cleanup; trap - EXIT INT TERM
   [[ "$_scen_fail" == 0 ]] || die "场景测试有失败项（见上方）"
   log "场景测试通过：dry-run 矩阵 6 组 + 订阅 200/404/429。真机项未覆盖：首次/重复安装、端口变更、关订阅、warp/direct 切换、卸载后重装、Tunnel 真实连通"
   exit 0
@@ -1107,6 +1118,9 @@ if [[ "$SELF_TEST" == 1 ]]; then
   if grep -q "ssl[.]wrap_socket" "$0"; then die "self-test 失败：订阅不应本地 TLS 包装"; fi
   grep -q 'BoundedServer(("127.0.0.1"' "$0" || die "self-test 失败：订阅应只监听回环"
   grep -q "CLIENT_UUID.*=~" "$0" || die "self-test 失败：UUID 格式校验缺失"
+  if grep -E 'curl.*-X (POST|PATCH)' "$0" | grep -q -- '--retr[y]'; then die "self-test 失败：WARP 注册不应自动重试"; fi
+  grep -q "_scen_cleanup" "$0" || die "self-test 失败：场景测试应有 trap 清理"
+  if grep -q 'echo cub[i]c' "$0"; then die "self-test 失败：BBR 读取失败不应猜值"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1182,8 +1196,8 @@ backup_bbr_prev() {
   fi
   if [[ ! -f /etc/argo-node/bbr-prev.txt ]]; then
     {
-      echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
-      echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+      echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" # 读失败留空，回滚跳过不猜值
+      echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
     } >/etc/argo-node/bbr-prev.txt
   fi
 }
@@ -1580,16 +1594,17 @@ backup_rollback() {
     i=$((i+1))
   done
   : >"$TMPDIR_WORK/rollback/services"
-  local svc state active
+  local svc state active frag
   for svc in "${ROLLBACK_SERVICES[@]}"; do
     state="$(systemctl is-enabled "$svc" 2>/dev/null || echo not-found)"
     active="$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
-    printf '%s\t%s\t%s\n' "$svc" "$state" "$active" >>"$TMPDIR_WORK/rollback/services"
+    frag="$(systemctl show -p FragmentPath --value "$svc" 2>/dev/null || true)"
+    printf '%s\t%s\t%s\t%s\n' "$svc" "$state" "$active" "$frag" >>"$TMPDIR_WORK/rollback/services"
   done
   # 系统参数类：BBR 内核运行参数快照（失败时恢复运行态，不只恢复 conf 文件）
   {
-    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
-    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+    echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" # 读失败留空，回滚跳过不猜值
+    echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   } >"$TMPDIR_WORK/rollback/sysctl-runtime"
   log "完整状态快照已备份到临时目录（失败自动回滚含删新文件/还原权限与服务启用状态，成功自动清理）"
 }
@@ -1615,6 +1630,7 @@ restore_rollback() {
     fi
     if [[ "$exists" == 1 ]]; then
       mkdir -p "$(dirname "$f")"
+      [[ -L "$TMPDIR_WORK/rollback/$i" ]] && rm -f "$f" # 原为链接 unit，先删再还原链接本身
       cp -a "$TMPDIR_WORK/rollback/$i" "$f" || true
       [[ "$mode" != "-" ]] && chmod "$mode" "$f" 2>/dev/null || true
     else
@@ -1632,14 +1648,19 @@ restore_rollback() {
   fi
   if [[ -f "$TMPDIR_WORK/rollback/services" ]]; then
     local svc state active
-    while IFS=$'\t' read -r svc state active; do
+    while IFS=$'\t' read -r svc state active frag; do
       case "$state" in
         enabled) systemctl enable "$svc" >/dev/null 2>&1 || true ;;
         enabled-runtime) systemctl enable --runtime "$svc" >/dev/null 2>&1 || true ;;
         disabled) systemctl disable "$svc" >/dev/null 2>&1 || true ;;
         masked) systemctl mask "$svc" >/dev/null 2>&1 || true ;;
         masked-runtime) systemctl mask --runtime "$svc" >/dev/null 2>&1 || true ;;
-        linked|linked-runtime) systemctl disable "$svc" >/dev/null 2>&1 || true ;; # 原为链接启用，恢复链接态近似
+        linked|linked-runtime)
+          # 按快照 FragmentPath 重建链接关系（linked 在 /etc，linked-runtime 在 /run）
+          _linkdir=/etc/systemd/system; [[ "$state" == linked-runtime ]] && _linkdir=/run/systemd/system
+          if [[ -n "${frag:-}" && -f "$frag" && "$frag" != "$_linkdir/$svc.service" ]]; then
+            mkdir -p "$_linkdir"; ln -sfn "$frag" "$_linkdir/$svc.service" 2>/dev/null || true
+          fi ;;
         not-found) systemctl disable "$svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$svc.service" ;; # 原不存在，清残留启用链接
         static|indirect|generated|transient|bad) : ;; # 无启用链接可恢复
         *) : ;;
@@ -1648,6 +1669,7 @@ restore_rollback() {
       if [[ "$active" == active ]]; then
         systemctl restart "$svc" >/dev/null 2>&1 || true
       elif [[ "$active" == inactive || "$active" == failed ]]; then
+        # failed 无法精确还原（systemd 无此操作），停服务近似 inactive
         systemctl stop "$svc" >/dev/null 2>&1 || true
       fi
     done <"$TMPDIR_WORK/rollback/services"
