@@ -51,7 +51,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.9"
+SCRIPT_VERSION="0.3.10"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -73,9 +73,8 @@ die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 # 安装成功后清理残余：临时目录/下载文件、wget 副本、旧备份目录（不动汇总/Clash/证书/配置）
 cleanup_residuals() {
   [[ -n "${TMPDIR_WORK:-}" ]] && rm -rf "$TMPDIR_WORK"
-  rm -f /tmp/install-argo-node.sh
-  find /root /tmp -maxdepth 1 -type f \( -name '*.sh.[0-9]*' -o -name '*.tar.gz.[0-9]*' -o -name '*.zip.[0-9]*' -o -name '*.deb.[0-9]*' \) -delete 2>/dev/null || true
-  log "已清理残余临时/备份文件"
+  rm -f /tmp/install-argo-node.sh /tmp/install-argo-node.sh.[0-9]*
+  log "已清理残余临时文件"
 }
 
 # 交互界面配色（非终端输出时自动关闭，不污染日志）
@@ -877,6 +876,13 @@ if [[ "$SELF_TEST" == 1 ]]; then
   else
     warn "self-test 未找到 Xray 二进制，跳过内核校验（正式安装时会校验）"
   fi
+  if grep -q "find /roo[t] /tmp" "$0"; then die "self-test 失败：cleanup 不应通配扫描删除"; fi
+  if grep -q "backup-[*]" "$0"; then die "self-test 失败：不应删除 backup 通配目录"; fi
+  grep -q "Xray 校验文件下载失败，已停止安装" "$0" || die "self-test 失败：校验 die 路径缺失"
+  grep -q "backup_bbr_prev" "$0" || die "self-test 失败：BBR 备份逻辑缺失"
+  grep -q "bbr-prev.txt" "$0" || die "self-test 失败：BBR 记录文件缺失"
+  grep -q "on_install_error" "$0" || die "self-test 失败：失败恢复逻辑缺失"
+  if grep -q "ufw allo[w]" "$0"; then die "self-test 失败：Tunnel 模式不应放行防火墙"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -940,8 +946,18 @@ do_system_update() {
     || warn "系统更新未完全成功"
   log "系统更新完成"
 }
+backup_bbr_prev() {
+  mkdir -p /etc/argo-node
+  if [[ ! -f /etc/argo-node/bbr-prev.txt ]]; then
+    {
+      echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo cubic)"
+      echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo fq_codel)"
+    } >/etc/argo-node/bbr-prev.txt
+  fi
+}
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
+  backup_bbr_prev
   cat >/etc/sysctl.d/99-argo-node-bbr.conf <<'SYSCTL_EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -975,7 +991,15 @@ do_uninstall() {
   fi
   systemctl daemon-reload
   rm -f /etc/sysctl.d/99-argo-node-bbr.conf
-  sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+  if [[ -f /etc/argo-node/bbr-prev.txt ]]; then
+    _prev_cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+    _prev_qdisc="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+    sysctl -w "net.ipv4.tcp_congestion_control=${_prev_cc:-cubic}" >/dev/null 2>&1 || true
+    [[ -n "$_prev_qdisc" ]] && sysctl -w "net.core.default_qdisc=$_prev_qdisc" >/dev/null 2>&1 || true
+    rm -f /etc/argo-node/bbr-prev.txt
+  else
+    sysctl -w net.ipv4.tcp_congestion_control=cubic >/dev/null 2>&1 || true
+  fi
   rm -rf /usr/local/argo-node /etc/argo-node
   [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
   rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
@@ -1260,7 +1284,15 @@ fi
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
 trap 'rm -rf "$TMPDIR_WORK"' EXIT
-trap 'warn "脚本在第 $LINENO 行出错，已停止。已完成步骤不会自动回滚，修复后直接重跑即可"' ERR
+on_install_error() {
+  warn "脚本在第 $1 行出错，已停止"
+  if [[ "${EXISTING:-0}" == 1 ]]; then
+    warn "尝试恢复旧服务 argo-node / argo-node-sub"
+    systemctl restart argo-node argo-node-sub >/dev/null 2>&1 || true
+  fi
+  warn "修复后直接重跑即可"
+}
+trap 'on_install_error $LINENO' ERR
 
 # ---------- 系统准备 ----------
 log "安装依赖"
@@ -1269,6 +1301,7 @@ apt-get update -y || { warn "apt update 失败，移除 cloudflared 源后重试
 apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl qrencode
 
 # ---------- BBR ----------
+backup_bbr_prev
 cat >/etc/sysctl.d/99-argo-node-bbr.conf <<'SYSCTL_EOF'
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -1290,15 +1323,14 @@ log "安装 Xray-core $XRAY_VERSION ($XRAY_ARCH)"
 _xray_pkg="Xray-linux-$XRAY_ARCH.zip"
 curl -fL --retry 3 -o "$TMPDIR_WORK/xray.zip" \
   "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg"
-if curl -fsSL --max-time 15 -o "$TMPDIR_WORK/xray.zip.dgst" \
-     "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg.dgst" 2>/dev/null; then
-  _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zip.dgst" | grep -oiE '[a-f0-9]{64}' | head -1 || true)"
-  _actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
-  if [[ -n "$_expected" ]]; then
-    [[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
-    log "安装包校验和验证通过"
-  fi
-fi
+curl -fsSL --retry 3 --max-time 15 -o "$TMPDIR_WORK/xray.zip.dgst" \
+  "https://github.com/XTLS/Xray-core/releases/download/$XRAY_VERSION/$_xray_pkg.dgst" \
+  || die "Xray 校验文件下载失败，已停止安装"
+_expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zip.dgst" | grep -oiE '[a-f0-9]{64}' | head -1 || true)"
+[[ -n "$_expected" ]] || die "Xray 校验文件解析不到 SHA256，已停止安装"
+_actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
+[[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
+log "安装包校验和验证通过"
 mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
