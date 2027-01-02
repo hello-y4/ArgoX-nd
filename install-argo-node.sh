@@ -59,7 +59,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.23"
+SCRIPT_VERSION="0.3.24"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -932,13 +932,17 @@ fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
   _scen_fail=0
+  _scen_deadline=$((SECONDS + 90)) # 场景总超时：dry-run 矩阵+订阅实测整体上限
   _scen_tmp=""
   _scen_cleanup() { [[ -n "${_scen_tmp:-}" && -d "$_scen_tmp" ]] && rm -rf "$_scen_tmp"; }
   trap _scen_cleanup EXIT INT TERM
   _scen_case() { # $1=名称 $2..=期望子串；环境由调用方 export
     local _name="$1"; shift
     local _out
-    _scen_to=(); command -v timeout >/dev/null && _scen_to=(timeout 12)
+    local _remain=$((_scen_deadline - SECONDS))
+    if [[ "$_remain" -le 0 ]]; then warn "场景 $_name 超过总超时 90s"; _scen_fail=1; return; fi
+    [[ "$_remain" -gt 12 ]] && _remain=12
+    _scen_to=(); command -v timeout >/dev/null && _scen_to=(timeout "$_remain")
     local _rc=0
     _out="$(ASSUME_YES=1 "${_scen_to[@]}" bash "$0" --dry-run </dev/null 2>&1)" || _rc=$?
     if [[ "$_rc" != 0 ]] || grep -q '\[x\]' <<<"$_out"; then
@@ -980,6 +984,10 @@ env = dict(os.environ, SUB_PORT=str(port), SUB_PATH="subscen",
            CLASH_SUB_PATH="subscen-clash",
            SUB_FILE=tmp + "/sub.txt", CLASH_SERVE_FILE=tmp + "/clash.yaml")
 proc = subprocess.Popen([sys.executable, tmp + "/sub-server.py"], env=env)
+def alive():
+    rc = proc.poll()
+    if rc is not None:
+        raise RuntimeError(f"sub server exited early rc={rc}")
 deadline = time.monotonic() + 25  # 整个订阅实测总超时，429 循环不无限拖
 def code(path):
     remain = deadline - time.monotonic()
@@ -992,14 +1000,17 @@ def code(path):
         return e.code, e.read()
 try:
     for _ in range(50):
+        alive()  # 进程已死就立即失败，不空等重试
         try:
             c, body = code("/subscen"); break
         except Exception:
             time.sleep(0.1)
+    alive()
     assert c == 200 and body == b"scen-sub-body", (c, body)
     c, _ = code("/nope"); assert c == 404, c
     seen429 = False
     for _ in range(70):
+        alive()
         c, _ = code("/subscen")
         if c == 429:
             seen429 = True; break
@@ -1262,6 +1273,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _grep_code "sha256sum" || die "self-test 失败：Geodata 应校验 .sha256sum"
   _grep_code "cloudflared 未能取得上游校验和" || die "self-test 失败：cloudflared 校验缺失应明示"
   _grep_code "root_cron=not-modified-by-script" || die "self-test 失败：crontab 不修改策略未记录"
+  _grep_code "masked unit 是指向 /dev/null 的符号链接" || die "self-test 失败：masked unit 符号链接备份缺失"
+  _grep_code "external-dns-originals" || die "self-test 失败：CF 多条 DNS 记录快照缺失"
+  _grep_code "_scen_deadline" || die "self-test 失败：场景总超时缺失"
+  _grep_code "sub server exited early" || die "self-test 失败：场景进程存活检查缺失"
   if _grep_code_e 'crontab[[:space:]]+(-[a-z]*[er]|/)'; then die "self-test 失败：不应整表写回 crontab（会覆盖外部修改）"; fi
   if _grep_code "/usr/local/bin/[a-z]"; then die "self-test 失败：本项目不应写 ops 命令到 /usr/local/bin"; fi
   if _grep_code "iptable[s]"; then die "self-test 失败：本项目不应有 hop/iptables 逻辑"; fi
@@ -1432,7 +1447,9 @@ do_uninstall() {
       enabled) systemctl enable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
       enabled-runtime) systemctl enable --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
       disabled) systemctl disable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
-      masked) systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      masked) # 已恢复为 ->/dev/null 链接即已 masked，mask 命令对已存在文件会失败
+        if [[ -L "/etc/systemd/system/$_svc.service" && "$(readlink "/etc/systemd/system/$_svc.service")" == /dev/null ]]; then :
+        else systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1; fi ;;
       masked-runtime) systemctl mask --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
       linked|linked-runtime|static|indirect) : ;; # 链接/静态状态随 unit 文件恢复，不强行改
       *) echo "警告：$_svc 原 enabled 状态 $_en 无法精确恢复"; _rc=1 ;;
@@ -1446,8 +1463,10 @@ do_uninstall() {
   }
   _uninstall_one_unit() { # $1=svc：只删带标记的脚本 unit；有原备份则还原文件+状态，失败保留备份
     local _svc="$1" _f="/etc/systemd/system/$1.service"
-    if [[ -f "/etc/argo-node/unit-orig/$_svc.service" ]]; then
+    if [[ -e "/etc/argo-node/unit-orig/$_svc.service" || -L "/etc/argo-node/unit-orig/$_svc.service" ]]; then
       systemctl disable --now "$_svc" >/dev/null 2>&1 || true
+      # 先删现文件再 cp -a：备份是 masked 符号链接时不能写穿到 /dev/null
+      rm -f "$_f"
       if cp -a "/etc/argo-node/unit-orig/$_svc.service" "$_f"; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         if _unit_restore_state "$_svc"; then
@@ -1473,7 +1492,7 @@ do_uninstall() {
   fi
   systemctl daemon-reload >/dev/null 2>&1 || { echo "警告：systemctl daemon-reload 失败"; _keep_backups=1; }
   # 复用 Tunnel 时 cloudflared 原 unit 备份若存在（旧安装接管过）不能随目录删掉
-  if [[ "$reused" == 1 && -f /etc/argo-node/unit-orig/cloudflared.service ]]; then
+  if [[ "$reused" == 1 && ( -e /etc/argo-node/unit-orig/cloudflared.service || -L /etc/argo-node/unit-orig/cloudflared.service ) ]]; then
     echo "警告：保留 cloudflared 原 unit 备份（复用模式未还原）"
     _keep_backups=1
   fi
@@ -1834,14 +1853,17 @@ backup_unit_takeover() { # 安装前同名非脚本 unit 持久备份，卸载�
   local svc f
   for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared; do
     f="/etc/systemd/system/$svc.service"
-    [[ -f "$f" ]] || continue
+    # masked unit 是指向 /dev/null 的符号链接（-f 为假），必须 -L 也算存在，
+    # 否则覆盖会毁掉 mask 且无备份；cp -a 保留链接本身
+    [[ -e "$f" || -L "$f" ]] || continue
     unit_is_ours "$f" && continue
-    [[ -f "$CONFIG_DIR/unit-orig/$svc.service" ]] && continue
+    [[ -e "$CONFIG_DIR/unit-orig/$svc.service" || -L "$CONFIG_DIR/unit-orig/$svc.service" ]] && continue
     mkdir -p "$CONFIG_DIR/unit-orig"; chmod 700 "$CONFIG_DIR/unit-orig"
     if cp -a "$f" "$CONFIG_DIR/unit-orig/$svc.service"; then
-      # 一并记录原 enabled/active，卸载恢复文件后恢复原服务状态
+      # 一并记录原 enabled/active 与链接目标，卸载恢复文件后恢复原服务状态
       { echo "enabled=$(systemctl is-enabled "$svc" 2>/dev/null || echo not-found)"
         echo "active=$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
+        [[ -L "$f" ]] && echo "link=$(readlink "$f")"
       } >"$CONFIG_DIR/unit-orig/$svc.state" || die "记录原有 $svc 服务状态失败，拒绝覆盖用户 unit"
       log "检测到安装前原有 $svc.service（非脚本所有），已持久备份文件与服务状态，卸载时还原"
     else
@@ -1855,9 +1877,10 @@ backup_rollback() {
   : >"$TMPDIR_WORK/rollback/manifest"
   local i=0 f mode
   for f in "${ROLLBACK_FILES[@]}"; do
-    if [[ -e "$f" ]]; then
+    if [[ -e "$f" || -L "$f" ]]; then
       cp -a "$f" "$TMPDIR_WORK/rollback/$i"
-      mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"
+      # 符号链接（如 masked ->/dev/null）不记权限：stat/chmod 会跟随到目标
+      if [[ -L "$f" ]]; then mode="-"; else mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"; fi
       printf '%s\t1\t%s\t%s\n' "$i" "$mode" "$f" >>"$TMPDIR_WORK/rollback/manifest"
     else
       printf '%s\t0\t-\t%s\n' "$i" "$f" >>"$TMPDIR_WORK/rollback/manifest"
@@ -1944,7 +1967,23 @@ restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配
             "https://api.cloudflare.com/client/v4$_path" >/dev/null 2>&1
     fi
   }
-  if [[ -s "$_dir/external-dns-original.json" ]]; then
+  if [[ -s "$_dir/external-dns-originals.json" && -n "${CF_ZONE_ID:-}" ]]; then
+    # 多条原记录：第一条 PUT 恢复，其余被删的逐条 POST 重建（不带 id）
+    local _first=1 _rec _rid
+    while read -r _rec; do
+      [[ -n "$_rec" ]] || continue
+      _rid="$(jq -r '.id // empty' <<<"$_rec")"
+      jq -c 'del(.id)' <<<"$_rec" >"$_dir/external-dns-restore-one.json"
+      if [[ "$_first" == 1 && -n "$_rid" ]]; then
+        _cf_rb PUT "/zones/$CF_ZONE_ID/dns_records/$_rid" "$_dir/external-dns-restore-one.json" \
+          || RB_FAILURES+=("Cloudflare DNS 原记录恢复失败: ${DOMAIN:-}")
+        _first=0
+      else
+        _cf_rb POST "/zones/$CF_ZONE_ID/dns_records" "$_dir/external-dns-restore-one.json" \
+          || RB_FAILURES+=("Cloudflare DNS 多余原记录重建失败: ${DOMAIN:-} ($_rid)")
+      fi
+    done < <(jq -c '.[]' "$_dir/external-dns-originals.json" 2>/dev/null)
+  elif [[ -s "$_dir/external-dns-original.json" ]]; then
     if [[ -n "$_eid" && -n "${CF_ZONE_ID:-}" ]]; then
       _cf_rb PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$_dir/external-dns-original.json" \
         || RB_FAILURES+=("Cloudflare DNS 原记录恢复失败: ${DOMAIN:-}")
@@ -1986,7 +2025,7 @@ restore_rollback() {
         RB_FAILURES+=("备份文件缺失: $f"); continue
       fi
       cp -a "$TMPDIR_WORK/rollback/$i" "$f" || { RB_FAILURES+=("文件恢复失败: $f"); continue; }
-      if [[ "$mode" != "-" ]]; then
+      if [[ "$mode" != "-" && ! -L "$f" ]]; then
         chmod "$mode" "$f" 2>/dev/null || RB_FAILURES+=("权限恢复失败: $f ($mode)")
       fi
     else
@@ -2018,7 +2057,9 @@ restore_rollback() {
         enabled) _rb_systemctl "$svc enable" enable "$svc" ;;
         enabled-runtime) _rb_systemctl "$svc enable --runtime" enable --runtime "$svc" ;;
         disabled) _rb_systemctl "$svc disable" disable "$svc" ;;
-        masked) _rb_systemctl "$svc mask" mask "$svc" ;;
+        masked)
+          if [[ -L "/etc/systemd/system/$svc.service" && "$(readlink "/etc/systemd/system/$svc.service")" == /dev/null ]]; then :
+          else _rb_systemctl "$svc mask" mask "$svc"; fi ;;
         masked-runtime) _rb_systemctl "$svc mask --runtime" mask --runtime "$svc" ;;
         linked|linked-runtime)
           _linkdir=/etc/systemd/system; [[ "$state" == linked-runtime ]] && _linkdir=/run/systemd/system
@@ -2430,10 +2471,21 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
     else
       warn "DNS 记录查询失败（非明确无记录），停止 DNS 修改，避免重复创建同名记录"
     fi
+    _dns_count=0
+    if [[ "$_dns_query_ok" == 1 ]]; then
+      _dns_count="$(jq -r '.result | length' <<<"$_dns_resp")"
+      if [[ "$_dns_count" -gt 1 ]]; then
+        warn "检测到 $DOMAIN 有 $_dns_count 条 DNS 记录：将保留第一条改为 Tunnel CNAME 并删除其余（原记录全部快照，失败回滚恢复）"
+      fi
+    fi
     if [[ "$_dns_query_ok" == 1 && -n "$_eid" ]]; then
       jq -c '.result[0] | {type,name,content,ttl,proxied}' <<<"$_dns_resp" \
         >"$TMPDIR_WORK/rollback/external-dns-original.json" \
         || { warn "DNS 原记录保存失败，停止 DNS 修改"; _dns_query_ok=0; }
+      # 多条记录：全部原记录（含 id）快照，删除多余条后回滚可逐条恢复
+      jq -c '[.result[] | {id,type,name,content,ttl,proxied}]' <<<"$_dns_resp" \
+        >"$TMPDIR_WORK/rollback/external-dns-originals.json" \
+        || { warn "DNS 多条原记录保存失败，停止 DNS 修改"; _dns_query_ok=0; }
     fi
     {
       echo "tunnel_id=$TUNNEL_ID"
@@ -2451,6 +2503,16 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       cf_api PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$TMPDIR_WORK/cname.json" \
         2>/dev/null | jq -e '.success == true' >/dev/null 2>&1 \
         || die "DNS CNAME 更新失败，已停止安装并回滚（原记录已快照）"
+      # 删除多余同名记录，避免轮询到旧目标；删失败停安装回滚恢复全部原记录
+      if [[ "${_dns_count:-0}" -gt 1 ]]; then
+        while read -r _extra_id; do
+          [[ -n "$_extra_id" && "$_extra_id" != "$_eid" ]] || continue
+          cf_api DELETE "/zones/$CF_ZONE_ID/dns_records/$_extra_id" \
+            2>/dev/null | jq -e '.success == true' >/dev/null 2>&1 \
+            || die "DNS 多余记录删除失败（$_extra_id），已停止安装并回滚恢复全部原记录"
+        done < <(jq -r '.result[].id' <<<"$_dns_resp")
+        log "已清理 $DOMAIN 的多余 DNS 记录（共 $_dns_count 条，只留 Tunnel CNAME）"
+      fi
       _dns_ok=1
     else
       _dns_new="$(cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$TMPDIR_WORK/cname.json" 2>/dev/null || true)"
@@ -2476,7 +2538,7 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       # 完成复查：记录确实指向预期 Tunnel
       _dns_verify="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null || true)"
       jq -e --arg t "$TUNNEL_ID.cfargotunnel.com" \
-        '.success == true and ([.result[]? | select(.content == $t)] | length > 0)' \
+        '.success == true and (.result | length == 1) and (.result[0].content == $t)' \
         <<<"$_dns_verify" >/dev/null 2>&1 \
         || die "DNS 复查未确认 $DOMAIN 指向 $TUNNEL_ID.cfargotunnel.com，已停止安装并回滚"
     fi
