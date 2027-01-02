@@ -50,10 +50,16 @@
 # 已有 Tunnel（不新建、不重注册，只把 Argo 路由合并进其 ingress 并保留
 # 原有路由，DNS 指向已有 Tunnel）；没有才建 Tunnel + 路径路由 + CNAME +
 # 注册 cloudflared。任一步失败回退手动，装完打印路由清单照着填。
+#
+# 供应链校验边界（不夸大）：系统包走 apt 发行版签名校验；Xray 的
+# .dgst、Geodata 的 .sha256sum、cloudflared release 说明里的 SHA256
+# 都与安装包来自同一发布渠道，只能证明下载完整性/防损坏与防传输篡改，
+# 不是独立签名、不能独立证明发布者身份（上游未提供可离线验证的独立
+# 签名材料时不编造）。HTTPS 证书校验不关闭；校验和不匹配一律停装。
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.22"
+SCRIPT_VERSION="0.3.23"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -1252,6 +1258,13 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _grep_code "BoundedSemaphore(128)" || die "self-test 失败：分流代理应有连接上限"
   _grep_code "卸载未完全成功" || die "self-test 失败：卸载失败不应谎报完成"
   _grep_code "_remove_own_unit" || die "self-test 失败：模式切换应清脚本旧 unit"
+  _grep_code "供应链校验边界" || die "self-test 失败：供应链校验边界说明缺失"
+  _grep_code "sha256sum" || die "self-test 失败：Geodata 应校验 .sha256sum"
+  _grep_code "cloudflared 未能取得上游校验和" || die "self-test 失败：cloudflared 校验缺失应明示"
+  _grep_code "root_cron=not-modified-by-script" || die "self-test 失败：crontab 不修改策略未记录"
+  if _grep_code_e 'crontab[[:space:]]+(-[a-z]*[er]|/)'; then die "self-test 失败：不应整表写回 crontab（会覆盖外部修改）"; fi
+  if _grep_code "/usr/local/bin/[a-z]"; then die "self-test 失败：本项目不应写 ops 命令到 /usr/local/bin"; fi
+  if _grep_code "iptable[s]"; then die "self-test 失败：本项目不应有 hop/iptables 逻辑"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1864,7 +1877,10 @@ backup_rollback() {
     echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" # 读失败留空，回滚跳过不猜值
     echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   } >"$TMPDIR_WORK/rollback/sysctl-runtime"
-  # 外部系统修改记录：apt 源已进 manifest；cron 本脚本不改，只记录原状备查；
+  # 外部系统修改记录：apt 源已进 manifest；crontab 本脚本不新增/不修改
+  # 任何条目（Geodata 更新走 Xray 内置 geodata cron，非系统 crontab），
+  # 快照只记录原状备查，回滚绝不整表写回——安装期间用户/其他程序对
+  # crontab 的外部修改因此原样保留，不会被旧快照覆盖（等效合并保留）；
   # argo-sub 若本次新建，失败/卸载保留（防 uid 复用），不自动删除。
   {
     echo "cloudflared_apt_source=manifest-managed"
@@ -2145,6 +2161,7 @@ if ! apt-get update -y; then
     die "apt update 失败，请检查软件源"
   fi
 fi
+# 系统包由 apt 按发行版仓库签名校验（独立于本脚本的信任根）
 apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3 ca-certificates iproute2 openssl qrencode
 
 # ---------- BBR ----------
@@ -2189,7 +2206,8 @@ _expected="$(grep -oiE 'SHA2-256=[[:space:]]*[a-f0-9]{64}' "$TMPDIR_WORK/xray.zi
 [[ -n "$_expected" ]] || die "Xray 校验文件解析不到 SHA256，已停止安装"
 _actual="$(sha256sum "$TMPDIR_WORK/xray.zip" | awk '{print $1}')"
 [[ "$_expected" == "$_actual" ]] || die "Xray 安装包校验和不匹配，已停止"
-log "安装包校验和验证通过"
+# .dgst 与安装包同为官方 release 渠道：只证明完整性，非独立来源签名
+log "Xray 安装包校验和验证通过（同渠道 .dgst，sha256=$_actual）"
 mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
@@ -2199,10 +2217,25 @@ mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
 for _dat in geoip.dat geosite.dat; do
-  curl -fL --connect-timeout 15 --max-time 180 --retry 3 --retry-max-time 400 -o "$TMPDIR_WORK/$_dat" \
-    "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat" \
-    || die "下载 $_dat 失败"
-  [[ -s "$TMPDIR_WORK/$_dat" ]] || die "下载 $_dat 为空文件，已停止"
+  # .sha256sum 与 .dat 同渠道，只验完整性非独立签名；latest 别名在两次
+  # 下载间翻版会假性不匹配，故整对重试一次，仍不匹配才停装
+  _dat_ok=0
+  for _try in 1 2; do
+    curl -fL --connect-timeout 15 --max-time 180 --retry 3 --retry-max-time 400 -o "$TMPDIR_WORK/$_dat" \
+      "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat" \
+      || die "下载 $_dat 失败"
+    [[ -s "$TMPDIR_WORK/$_dat" ]] || die "下载 $_dat 为空文件，已停止"
+    curl -fsSL --connect-timeout 15 --max-time 60 --retry 3 --retry-max-time 180 -o "$TMPDIR_WORK/$_dat.sha256sum" \
+      "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/$_dat.sha256sum" \
+      || die "下载 $_dat 校验文件失败，已停止安装"
+    _dat_expected="$(grep -oiE '^[a-f0-9]{64}' "$TMPDIR_WORK/$_dat.sha256sum" | head -1 || true)"
+    [[ -n "$_dat_expected" ]] || die "$_dat 校验文件解析不到 SHA256，已停止安装"
+    _dat_actual="$(sha256sum "$TMPDIR_WORK/$_dat" | awk '{print $1}')"
+    if [[ "$_dat_expected" == "$_dat_actual" ]]; then _dat_ok=1; break; fi
+    warn "$_dat 校验和不匹配（第 $_try 次，可能是 latest 翻版竞态）"
+  done
+  [[ "$_dat_ok" == 1 ]] || die "$_dat 校验和不匹配，已停止"
+  log "$_dat 校验和验证通过（同渠道 .sha256sum，sha256=$_dat_actual）"
   install -m 644 "$TMPDIR_WORK/$_dat" "$INSTALL_DIR/$_dat.tmp" && mv -f "$INSTALL_DIR/$_dat.tmp" "$INSTALL_DIR/$_dat"
 done
 
@@ -2280,6 +2313,19 @@ install_cloudflared() {
   curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/cloudflared.deb" \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH.deb" \
     || die "cloudflared 下载失败"
+  # release 说明里的 SHA256 与 .deb 同渠道，只验完整性非独立签名；
+  # 取不到/解析不到时明示未校验并记录实际哈希，不假装已验证
+  _cf_actual="$(sha256sum "$TMPDIR_WORK/cloudflared.deb" | awk '{print $1}')"
+  _cf_expected="$(curl -fsSL --connect-timeout 10 --max-time 30 \
+      https://api.github.com/repos/cloudflare/cloudflared/releases/latest 2>/dev/null \
+    | jq -r '.body // empty' 2>/dev/null \
+    | grep -oE "cloudflared-linux-$CF_ARCH\.deb: [a-f0-9]{64}" | grep -oE '[a-f0-9]{64}' | head -1 || true)"
+  if [[ -n "$_cf_expected" ]]; then
+    [[ "$_cf_expected" == "$_cf_actual" ]] || die "cloudflared 安装包校验和不匹配，已停止"
+    log "cloudflared 校验和验证通过（同渠道 release 说明，sha256=$_cf_actual）"
+  else
+    warn "cloudflared 未能取得上游校验和，未做完整性校验（实际 sha256=$_cf_actual，仅记录）"
+  fi
   dpkg -i "$TMPDIR_WORK/cloudflared.deb" >/dev/null 2>&1 \
     || apt-get install -y -f >/dev/null \
     || die "cloudflared 安装失败"
