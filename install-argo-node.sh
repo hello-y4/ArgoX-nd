@@ -59,7 +59,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.28"
+SCRIPT_VERSION="0.3.29"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -607,8 +607,21 @@ detect_existing_tunnel_id() {
 
 # 订阅服务专用低权限系统用户（无证书文件，只需组读订阅文件）
 ensure_sub_user() {
-  getent group argo-sub >/dev/null || groupadd --system argo-sub
-  if ! id -u argo-sub >/dev/null 2>&1; then
+  # 已有同名用户/组必须校验是系统账号：普通用户同名时拒绝借用其身份跑订阅
+  if getent group argo-sub >/dev/null; then
+    local _gid; _gid="$(getent group argo-sub | cut -d: -f3)"
+    [[ "$_gid" =~ ^[0-9]+$ ]] && (( _gid < 1000 )) || die "已有 argo-sub 组不是系统组（gid=$_gid），拒绝使用，请改名或删除后重跑"
+  else
+    groupadd --system argo-sub
+  fi
+  if id -u argo-sub >/dev/null 2>&1; then
+    local _uid _shell _home
+    _uid="$(id -u argo-sub)"; _shell="$(getent passwd argo-sub | cut -d: -f7)"; _home="$(getent passwd argo-sub | cut -d: -f6)"
+    [[ "$_uid" =~ ^[0-9]+$ ]] && (( _uid < 1000 )) || die "已有 argo-sub 用户不是系统用户（uid=$_uid），拒绝使用"
+    case "$_shell" in */nologin|*/false) ;; *) die "已有 argo-sub 用户 shell=$_shell 不是 nologin/false，拒绝使用" ;; esac
+    case "$_home" in /nonexistent|/var/empty|/usr/sbin|/bin|/sbin|"") ;; *) warn "argo-sub home=$_home 非典型系统账号，请确认是脚本创建的" ;; esac
+    id -nG argo-sub | tr ' ' '\n' | grep -qx argo-sub || die "argo-sub 用户不在 argo-sub 组，拒绝使用"
+  else
     local _shell=/usr/sbin/nologin
     [[ -x "$_shell" ]] || _shell=/bin/false
     useradd --system --gid argo-sub --no-create-home --shell "$_shell" argo-sub
@@ -631,6 +644,14 @@ check_install_dirs_not_symlink() {
 # 写凭据/汇总文件前先删符号链接本身：重定向/cp/chmod 都会跟随链接
 # 写穿到目标文件（改内容+权限），删链接后写的是新建普通文件。
 unlink_if_symlink() { [[ -L "$1" ]] && rm -f "$1"; return 0; }
+# 原子写文件：同目录临时普通文件写好再 mv 替换，目标是符号链接时只替换
+# 链接本身、绝不写穿目标（unit/BBR/env 统一走这里）。$1=目标 $2=权限(默认644)
+atomic_cat() {
+  local _dst="$1" _mode="${2:-644}" _tmp
+  _tmp="$(mktemp "$(dirname "$_dst")/.argo-tmp.XXXXXX")" || return 1
+  if cat >"$_tmp" && chmod "$_mode" "$_tmp" && mv -f "$_tmp" "$_dst"; then return 0; fi
+  rm -f "$_tmp"; return 1
+}
 
 # 订阅文件/目录权限统一收放：on 时 argo-sub 组读（目录 750、文件 640）；
 # off 时完整回收——订阅文件 root:root 600、配置目录 root:root 700，
@@ -733,14 +754,19 @@ class Handler(BaseHTTPRequestHandler):
     def _serve(self, head_only=False):
         self._serve_inner(head_only)
     def _serve_inner(self, head_only=False):
-        if not rate_ok(self.client_address[0]):
-            self.send_response(429)
+        route = ROUTES.get(self.path.split("?", 1)[0])
+        if route is None:  # 404 不计入限流（扫描不挤占正常订阅额度）
+            self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        route = ROUTES.get(self.path.split("?", 1)[0])
-        if route is None:
-            self.send_response(404)
+        # 经 Tunnel 时真实客户端 IP 在 CF-Connecting-IP（本服务只监听
+        # 127.0.0.1，能直连者已在本机）；格式不合法回退连接地址
+        ip = self.headers.get("CF-Connecting-IP", "").strip()
+        if not ip or len(ip) > 45 or any(c not in "0123456789abcdefABCDEF:." for c in ip):
+            ip = self.client_address[0]
+        if not rate_ok(ip):
+            self.send_response(429)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -816,7 +842,17 @@ ROUTES = []
 for item in os.environ.get("DISPATCH_ROUTES", "").split(","):
     if "=" in item:
         path, port = item.split("=", 1)
-        ROUTES.append(("/" + path.strip("/"), int(port)))
+        path = path.strip("/")
+        # 前缀校验：只允许路径字符、非空、不重复；端口 1024-65535
+        if not path or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/_-" for c in path) or ".." in path or "//" in path:
+            raise SystemExit("DISPATCH_ROUTES 路径不合法: " + path)
+        port = int(port)
+        if not 1024 <= port <= 65535:
+            raise SystemExit("DISPATCH_ROUTES 端口不合法: " + str(port))
+        if any(p == "/" + path for p, _ in ROUTES):
+            raise SystemExit("DISPATCH_ROUTES 路径重复: " + path)
+        ROUTES.append(("/" + path, port))
+ROUTES.sort(key=lambda r: -len(r[0]))  # 最长前缀优先
 
 def relay(src, dst):
     try:
@@ -857,8 +893,8 @@ def handle(client):
             client.close()
             return
         upstream = socket.create_connection(("127.0.0.1", target), timeout=10)
-        upstream.settimeout(None)
-        client.settimeout(None)
+        upstream.settimeout(3600)  # relay 空闲超时，防连接永久占名额
+        client.settimeout(3600)
         upstream.sendall(buf)
         threading.Thread(target=relay, args=(client, upstream), daemon=True).start()
         relay(upstream, client)
@@ -891,6 +927,23 @@ while True:
 DISPATCH_EOF
 }
 
+valid_warp_reg() { # $1=文件：字段/密钥/IP/endpoint 完整校验
+  local _f="$1"
+  [[ -f "$_f" ]] || return 1
+  jq -e '
+    (.privateKey | type == "string" and contains("PRIVATE KEY"))
+    and (.publicKey | type == "string" and length >= 40)
+    and (.address | type == "array" and length > 0 and all(.[]; type == "string" and length > 0))
+    and ((.endpoint // "162.159.198.2") | type == "string" and length > 0)
+  ' "$_f" >/dev/null 2>&1 || return 1
+  jq -r '.privateKey' "$_f" | openssl pkey -noout >/dev/null 2>&1 || return 1
+  jq -r '.address[]' "$_f" | while read -r _a; do
+    _a="${_a%%/*}"
+    python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$_a" 2>/dev/null || exit 1
+  done || return 1
+  local _ep; _ep="$(jq -r '.endpoint // "162.159.198.2"' "$_f")"
+  [[ "$_ep" =~ ^[A-Za-z0-9.:-]+$ ]] || return 1
+}
 register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   local base="https://api.cloudflareclient.com/v0a4471"
   local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
@@ -960,7 +1013,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
        endpoint: (($c.peers[0].endpoint.v4 // "162.159.198.2")
                   | sub(":[0-9]+$"; ""))}' \
     >"$TMPDIR_WORK/warp-reg.json" || return 1
-  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null || return 1
+  valid_warp_reg "$TMPDIR_WORK/warp-reg.json" || { warn "WARP 注册结果校验不完整（密钥/地址/endpoint）"; return 1; }
   [[ -n "$pending" ]] && rm -f "$pending"  # enroll 完成，中间状态作废
   return 0
 }
@@ -1738,7 +1791,7 @@ write_bbr_conf() {
     return 1
   fi
   backup_bbr_prev || { warn "BBR 原始状态备份失败，跳过写入 BBR，不覆盖用户原文件"; return 1; }
-  cat >"$BBR_CONF" <<SYSCTL_EOF || { warn "BBR 配置写入失败"; restore_bbr_prev >/dev/null 2>&1 || true; return 1; }
+  atomic_cat "$BBR_CONF" 644 <<SYSCTL_EOF || { warn "BBR 配置写入失败"; restore_bbr_prev >/dev/null 2>&1 || true; return 1; }
 $BBR_MARKER
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
@@ -1798,8 +1851,9 @@ restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
   # 复用已有 Tunnel 安装时写了标记：cloudflared 是原有服务，卸载不删
-  local reused=0
+  local reused=0 _cf_owned=0
   [[ -f /etc/argo-node/reused-tunnel ]] && reused=1
+  [[ -f /etc/argo-node/cloudflared-owned ]] && grep -q '^owned=1$' /etc/argo-node/cloudflared-owned && _cf_owned=1
   if [[ "$reused" == 1 ]]; then
     echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
     echo "检测到复用已有 Tunnel：保留 cloudflared 服务与 /etc/cloudflared 不动"
@@ -1884,7 +1938,15 @@ do_uninstall() {
     [[ "$_bbr_had" == 0 ]] && echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
     rm -rf /etc/argo-node
   fi
-  [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
+  if [[ "$reused" == 0 ]]; then
+    # /etc/cloudflared 所有权看安装记录：脚本创建才整目录删；预先存在或
+    # 无记录（旧版）只保留并提示，不误删用户自己的 Tunnel 配置/凭据
+    if [[ "$_cf_owned" == 1 ]]; then
+      rm -rf /etc/cloudflared
+    elif [[ -d /etc/cloudflared ]]; then
+      echo "保留 /etc/cloudflared（无脚本所有权记录或安装前已存在；确认无用后手动删）"
+    fi
+  fi
   # apt 源曾被脚本临时禁用（.bak-argo）且现无 .list：卸载时恢复，不留禁用状态
   if [[ ! -f /etc/apt/sources.list.d/cloudflared.list && -f /etc/apt/sources.list.d/cloudflared.list.bak-argo ]]; then
     mv /etc/apt/sources.list.d/cloudflared.list.bak-argo /etc/apt/sources.list.d/cloudflared.list \
@@ -1946,7 +2008,10 @@ if [[ "$TUNNEL_MODE" == fixed ]]; then
     || die "域名格式不对: $DOMAIN（填 Tunnel 公共主机名，如 node.example.com；每段不以连字符开头/结尾）"
   prompt_secret CF_API_TOKEN "Cloudflare API token（Zone Read + DNS Edit + Tunnel Edit，全自动${EXISTING_TUNNEL_ID:+合并路由进已有 Tunnel}${EXISTING_TUNNEL_ID:-建 Tunnel/路由/DNS}）"
   if [[ -n "${CF_API_TOKEN:-}" ]]; then
-    if [[ "$DRY_RUN" == 1 ]]; then
+    if [[ "$DRY_RUN" != 1 ]] && ! command -v curl >/dev/null; then
+      warn "缺少 curl，无法查询 Zone/Account ID，全自动不可用：先 apt-get install -y curl 后重跑，或回退手动模式"
+      CF_AUTO=0; CF_API_TOKEN=""
+    elif [[ "$DRY_RUN" == 1 ]]; then
       CF_AUTO=1
     else
       # Zone ID 与 Account ID 由 token 查域名自动推导，不交互询问
@@ -2036,6 +2101,7 @@ except Exception:
 PYEOF
   fi
   [[ -f "$CONFIG_DIR/sub.env" ]] && sed -n 's/^SUB_PORT=//p' "$CONFIG_DIR/sub.env"
+  [[ -f "$CONFIG_DIR/dispatch.env" ]] && sed -n 's/^DISPATCH_PORT=//p' "$CONFIG_DIR/dispatch.env"
   return 0
 }
 port_in_use() { # $1=端口（TCP，只查 127.0.0.1；旧安装自己的端口不算冲突）
@@ -2199,7 +2265,7 @@ ROLLBACK_FILES=(
   "$INSTALL_DIR/sub-server.py" "$INSTALL_DIR/dispatch.py"
   "$CONFIG_DIR/sub.env" "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
   "$CONFIG_DIR/dispatch.env" "$CONFIG_DIR/cloudflared.env"
-  "$CONFIG_DIR/warp-reg.json" "$CONFIG_DIR/reused-tunnel"
+  "$CONFIG_DIR/reused-tunnel" "$CONFIG_DIR/cloudflared-owned"
   "$SUMMARY" "$CLASH_FILE"
   /etc/systemd/system/argo-node.service /etc/systemd/system/argo-node-sub.service
   /etc/systemd/system/argo-dispatch.service /etc/systemd/system/argo-quick-tunnel.service
@@ -2304,6 +2370,7 @@ backup_rollback() {
   # argo-sub 若本次新建，失败/卸载保留（防 uid 复用），不自动删除。
   {
     echo "cloudflared_apt_source=manifest-managed"
+    [[ -d /etc/cloudflared ]] && echo "cloudflared_dir_preexisting=1" || echo "cloudflared_dir_preexisting=0"
     echo "root_cron=not-modified-by-script"
     echo "cron_service_enabled=$(systemctl is-enabled cron 2>/dev/null || echo not-found)"
     echo "cron_service_active=$(systemctl is-active cron 2>/dev/null || echo inactive)"
@@ -2406,7 +2473,14 @@ restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配
 }
 restore_rollback() {
   [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
+  trap '' INT TERM  # 回滚中忽略信号，防二次中断把恢复做一半
   RB_FAILURES=()
+  # 先停服务再恢复文件/二进制，防运行中进程写回或用旧 inode
+  local _svc_stop
+  for _svc_stop in argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared; do
+    [[ "$_svc_stop" == cloudflared && "${REUSED_TUNNEL:-0}" == 1 ]] && continue
+    systemctl stop "$_svc_stop" >/dev/null 2>&1 || true
+  done
   local i exists ftype mode target f owner
   local -a _mf=()
   while IFS=$'\t' read -ra _mf; do
@@ -2631,8 +2705,14 @@ if [[ "$TUNNEL_MODE" == fixed ]]; then
   rm -f "$CONFIG_DIR/dispatch.env"
   systemctl daemon-reload >/dev/null 2>&1 || true
 else
-  _remove_own_unit cloudflared
-  rm -f "$CONFIG_DIR/cloudflared.env" "$CONFIG_DIR/reused-tunnel"
+  if [[ -f "$CONFIG_DIR/reused-tunnel" ]]; then
+    # 上次是复用已有 Tunnel：cloudflared 是用户原有服务，切 quick 也不碰；
+    # 旧固定路由仍指向本地端口，装完提示清理（见汇总/警告）
+    warn "检测到复用已有 Tunnel 标记：保留原 cloudflared 服务与配置不停止/删除；旧 Tunnel 里指向本机的 Argo 路由请在面板手动清理，避免与 quick 域名并存"
+  else
+    _remove_own_unit cloudflared
+    rm -f "$CONFIG_DIR/cloudflared.env" "$CONFIG_DIR/reused-tunnel"
+  fi
   systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 
@@ -2713,8 +2793,9 @@ mkdir -p "$TMPDIR_WORK/xray-pkg"
 unzip -o -q "$TMPDIR_WORK/xray.zip" -d "$TMPDIR_WORK/xray-pkg"
 [[ -x "$TMPDIR_WORK/xray-pkg/xray" ]] || die "Xray 安装包结构异常"
 
-[[ "$EXISTING" == 1 ]] && systemctl stop argo-node || true
+systemctl stop argo-node >/dev/null 2>&1 || true  # 装二进制/Geodata 前先停，防运行中覆盖
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
+unlink_if_symlink "$INSTALL_DIR/xray"
 install -m 755 "$TMPDIR_WORK/xray-pkg/xray" "$INSTALL_DIR/xray"
 log "下载 Geodata（Loyalsoldier geoip/geosite）"
 for _dat in geoip.dat geosite.dat; do
@@ -2751,14 +2832,15 @@ EXIT_TAG="direct"
 WARP_OUTBOUND_FILE=""
 WARP_FAIL=""
 if [[ "$WARP_MODE" == warp-masque ]]; then
-if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && jq -e '.publicKey and (.address | length > 0)' "$CONFIG_DIR/warp-reg.json" >/dev/null 2>&1; then
+if [[ -f "$CONFIG_DIR/warp-reg.json" ]] && valid_warp_reg "$CONFIG_DIR/warp-reg.json"; then
   cp -a "$CONFIG_DIR/warp-reg.json" "$TMPDIR_WORK/warp-reg.json"
   log "复用已有 WARP 设备注册（出口保持不变）"
   build_warp_outbound "$TMPDIR_WORK/warp-reg.json" >"$TMPDIR_WORK/warp-outbound.json"
   WARP_OUTBOUND_FILE="$TMPDIR_WORK/warp-outbound.json"
   EXIT_TAG="warp-masque"
 elif register_warp_masque; then
-  install -m 600 "$TMPDIR_WORK/warp-reg.json" "$CONFIG_DIR/warp-reg.json"
+  unlink_if_symlink "$CONFIG_DIR/warp-reg.json"
+install -m 600 "$TMPDIR_WORK/warp-reg.json" "$CONFIG_DIR/warp-reg.json"
   build_warp_outbound "$TMPDIR_WORK/warp-reg.json" >"$TMPDIR_WORK/warp-outbound.json"
   WARP_OUTBOUND_FILE="$TMPDIR_WORK/warp-outbound.json"
   EXIT_TAG="warp-masque"
@@ -2777,9 +2859,10 @@ if ! "$INSTALL_DIR/xray" run -test -config "$TMPDIR_WORK/config.json" \
   die "配置被 Xray 拒绝，已停止（上方是内核报错）"
 fi
 log "Xray 配置校验通过"
+unlink_if_symlink "$CONFIG_DIR/config.json"
 install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
 
-cat >/etc/systemd/system/argo-node.service <<EOF
+atomic_cat /etc/systemd/system/argo-node.service 644 <<EOF
 [Unit]
 Description=Argo Node (VLESS+WS / VLESS+XHTTP via Cloudflare Tunnel)
 # ArgoX-nd managed
@@ -2809,7 +2892,7 @@ log "argo-node 已启动（$NODE_DESC）"
 
 # ---------- cloudflared（Argo 隧道连接器） ----------
 install_cloudflared() {
-  command -v cloudflared >/dev/null && return 0
+  if command -v cloudflared >/dev/null; then CF_BIN="$(command -v cloudflared)"; return 0; fi
   log "安装 cloudflared"
   curl -fL --connect-timeout 15 --max-time 300 --retry 3 --retry-max-time 600 -o "$TMPDIR_WORK/cloudflared.deb" \
     "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH.deb" \
@@ -2830,6 +2913,8 @@ install_cloudflared() {
   dpkg -i "$TMPDIR_WORK/cloudflared.deb" >/dev/null 2>&1 \
     || apt-get install -y -f >/dev/null \
     || die "cloudflared 安装失败"
+  CF_BIN="$(command -v cloudflared || true)"
+  [[ -n "${CF_BIN:-}" && -x "$CF_BIN" ]] || die "cloudflared 装完仍找不到可执行文件（command -v 无结果）"
 }
 # ---------- 固定隧道全自动（CF API 建 Tunnel + 路径路由 + CNAME） ----------
 # 任一步失败只警告并回退手动清单，不中断安装；token 用完即清。
@@ -2847,7 +2932,18 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
         "https://api.cloudflare.com/client/v4$path"
     fi
   }
-  TUNNEL_ID=""; _tunnel_ok=0; _tunnel_created=0
+  TUNNEL_ID=""; _tunnel_ok=0; _tunnel_created=0; _tunnel_existed=0
+  # CF 状态意图先写：任何远端修改（建 Tunnel/ingress/DNS）之前先落盘意图，
+  # 中途崩溃/回滚据此知道要恢复什么，不等改完才记录
+  write_cf_state() {
+    { echo "tunnel_id=${TUNNEL_ID:-}"
+      echo "tunnel_created=${_tunnel_created:-0}"
+      echo "tunnel_name=${TUNNEL_NAME:-}"
+      echo "dns_record_id=${_eid:-}"
+      echo "domain=${DOMAIN:-}"
+    } >"$TMPDIR_WORK/rollback/external-cf-state" 2>/dev/null
+  }
+  _eid=""; write_cf_state || warn "CF 状态意图记录写入失败"
   if [[ -n "$EXISTING_TUNNEL_ID" ]]; then
     # 复用已有 Tunnel：只核对存在且为远程管理，不新建、不取 token、不重注册
     _tinfo="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$EXISTING_TUNNEL_ID" 2>/dev/null || true)"
@@ -2871,16 +2967,18 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       TUNNEL_ID="__query_failed__"
     else
       TUNNEL_ID="$(jq -r '[.result[]? | select(.deleted_at == null)][0].id // empty' <<<"$_tun_resp")"
+      [[ -n "$TUNNEL_ID" ]] && _tunnel_existed=1  # 同名已存在：ingress 必须 merge 不覆盖
     fi
     if [[ "$TUNNEL_ID" == "__query_failed__" ]]; then
       TUNNEL_ID=""
     elif [[ -z "$TUNNEL_ID" ]]; then
+      write_cf_state || true  # 建 Tunnel 前先记意图
       jq -n --arg name "$TUNNEL_NAME" '{name:$name, config_src:"cloudflare"}' \
         >"$TMPDIR_WORK/tunnel.json"
       _tun_new="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null || true)"
       if jq -e '.success == true' <<<"$_tun_new" >/dev/null 2>&1; then
         TUNNEL_ID="$(jq -r '.result.id // empty' <<<"$_tun_new")"
-        [[ -n "$TUNNEL_ID" ]] && _tunnel_created=1
+        [[ -n "$TUNNEL_ID" ]] && { _tunnel_created=1; write_cf_state || true; }
       else
         TUNNEL_ID=""; warn "Tunnel 创建未确认成功（.success 非 true），不继续全自动"
       fi
@@ -2905,9 +3003,15 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       jq -c '{config:{ingress:(.result.config.ingress // [])}}' <<<"$_orig_cfg" \
         >"$TMPDIR_WORK/rollback/external-ingress-original.json" 2>/dev/null || true
     fi
-    if [[ "$REUSED_TUNNEL" == 1 ]]; then
+    write_cf_state || true  # ingress 修改前更新意图
+    if [[ "$REUSED_TUNNEL" == 1 || "$_tunnel_existed" == 1 ]]; then
+      # 复用/同名已存在 Tunnel：一律 merge 保留原路由，绝不整表覆盖
       _cur="$(jq -c '.result.config.ingress // []' <<<"$_orig_cfg" 2>/dev/null || true)"
-      if [[ -n "$_cur" ]]; then
+      if [[ -n "$_cur" ]] && jq -e 'type == "array"' <<<"$_cur" >/dev/null 2>&1; then
+        # 同域名残留路由提示：merge 只清同 path/同本地端口的旧 Argo 路由，
+        # 其余同域名路由保留，列出来让用户确认是否手动清理
+        _residual="$(jq -r --arg h "$DOMAIN" '[.[] | select(.hostname == $h) | (.path // "(无path)") + " -> " + (.service // "")] | join("; ")' <<<"$_cur" 2>/dev/null || true)"
+        [[ -n "$_residual" ]] && warn "已有 Tunnel 同域名现有路由（merge 保留非本脚本的）：$_residual"
         printf '%s' "$_cur" | merge_ingress_json >"$TMPDIR_WORK/ingress.json"
       else
         warn "读已有 Tunnel ingress 失败，为免覆盖原路由不写入，手动加 Argo 路由"
@@ -2938,6 +3042,15 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
         warn "检测到 $DOMAIN 有 $_dns_count 条 DNS 记录：将保留第一条改为 Tunnel CNAME 并删除其余（原记录全部快照，失败回滚恢复）"
       fi
     fi
+    if [[ "$_dns_query_ok" == 1 ]]; then
+      # 只处理 A/AAAA/CNAME：同名有 MX/TXT 等其他类型记录时停 DNS 修改，
+      # 不删不改，避免误删邮箱/验证记录
+      _bad_types="$(jq -r '[.result[] | select(.type != "A" and .type != "AAAA" and .type != "CNAME") | .type] | unique | join(",")' <<<"$_dns_resp")"
+      if [[ -n "$_bad_types" ]]; then
+        warn "$DOMAIN 存在非 A/AAAA/CNAME 记录（$_bad_types），停止 DNS 自动修改，请面板手动把 $DOMAIN 指向 Tunnel；其余安装继续"
+        _dns_query_ok=0
+      fi
+    fi
     if [[ "$_dns_query_ok" == 1 && -n "$_eid" ]]; then
       jq -c '.result[0] | {type,name,content,ttl,proxied}' <<<"$_dns_resp" \
         >"$TMPDIR_WORK/rollback/external-dns-original.json" \
@@ -2947,12 +3060,7 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
         >"$TMPDIR_WORK/rollback/external-dns-originals.json" \
         || { warn "DNS 多条原记录保存失败，停止 DNS 修改"; _dns_query_ok=0; }
     fi
-    {
-      echo "tunnel_id=$TUNNEL_ID"
-      echo "tunnel_created=${_tunnel_created:-0}"
-      echo "dns_record_id=$_eid"
-    } >"$TMPDIR_WORK/rollback/external-cf-state" \
-      || { warn "外部状态记录写入失败，停止 DNS 修改"; _dns_query_ok=0; }
+    write_cf_state || { warn "外部状态记录写入失败，停止 DNS 修改"; _dns_query_ok=0; }
     jq -n --arg name "$DOMAIN" --arg target "$TUNNEL_ID.cfargotunnel.com" \
       '{type:"CNAME",name:$name,content:$target,ttl:1,proxied:true}' \
       >"$TMPDIR_WORK/cname.json"
@@ -3023,13 +3131,11 @@ if [[ "$TUNNEL_MODE" == quick ]]; then
   unlink_if_symlink "$INSTALL_DIR/dispatch.py"; unlink_if_symlink "$CONFIG_DIR/dispatch.env"
   build_dispatch_py >"$INSTALL_DIR/dispatch.py"
   chmod 755 "$INSTALL_DIR/dispatch.py"
-  umask 077
-  cat >"$CONFIG_DIR/dispatch.env" <<DISPATCH_ENV_EOF
+  atomic_cat "$CONFIG_DIR/dispatch.env" 600 <<DISPATCH_ENV_EOF
 DISPATCH_PORT=$DISPATCH_PORT
 DISPATCH_ROUTES=${_routes%,}
 DISPATCH_ENV_EOF
-  chmod 600 "$CONFIG_DIR/dispatch.env"
-  cat >/etc/systemd/system/argo-dispatch.service <<DISPATCH_SVC_EOF
+  atomic_cat /etc/systemd/system/argo-dispatch.service 644 <<DISPATCH_SVC_EOF
 [Unit]
 Description=Argo Node Path Dispatcher (quick tunnel)
 # ArgoX-nd managed
@@ -3054,7 +3160,7 @@ DISPATCH_SVC_EOF
     || { journalctl -u argo-dispatch -n 20 --no-pager >&2 || true; die "分流代理启动失败"; }
   log "路径分流代理已启动（127.0.0.1:$DISPATCH_PORT）"
   install_cloudflared
-  cat >/etc/systemd/system/argo-quick-tunnel.service <<QUICK_SVC_EOF
+  atomic_cat /etc/systemd/system/argo-quick-tunnel.service 644 <<QUICK_SVC_EOF
 [Unit]
 Description=Argo Quick Tunnel (trycloudflare)
 # ArgoX-nd managed
@@ -3063,7 +3169,7 @@ After=network.target argo-dispatch.service
 [Service]
 Type=simple
 User=root
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --protocol $CF_PROTOCOL --url http://localhost:$DISPATCH_PORT
+ExecStart=${CF_BIN:-/usr/bin/cloudflared} tunnel --no-autoupdate --protocol $CF_PROTOCOL --url http://localhost:$DISPATCH_PORT
 Restart=on-failure
 RestartSec=5
 
@@ -3100,10 +3206,18 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   # 随后 restart 报 Unit not found。自写 unit，token 放 600 环境文件。
   cloudflared service uninstall >/dev/null 2>&1 || true
   mkdir -p "$CONFIG_DIR"
+  # 记录 /etc/cloudflared 所有权：安装前不存在=脚本创建（卸载可整删），
+  # 已存在=用户原有（卸载保留）。判断依据快照时记录。
+  if grep -q '^cloudflared_dir_preexisting=1$' "$TMPDIR_WORK/rollback/external-changes.txt" 2>/dev/null; then
+    printf 'owned=0\n' >"$CONFIG_DIR/cloudflared-owned"
+  else
+    printf 'owned=1\n' >"$CONFIG_DIR/cloudflared-owned"
+  fi
+  chmod 600 "$CONFIG_DIR/cloudflared-owned"
   unlink_if_symlink "$CONFIG_DIR/cloudflared.env"
-  printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >"$CONFIG_DIR/cloudflared.env"
+  ( umask 077; printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >"$CONFIG_DIR/cloudflared.env" )
   chmod 600 "$CONFIG_DIR/cloudflared.env"
-  cat >/etc/systemd/system/cloudflared.service <<CF_SVC_EOF
+  atomic_cat /etc/systemd/system/cloudflared.service 644 <<CF_SVC_EOF
 [Unit]
 Description=Cloudflare Tunnel (ArgoX-nd)
 # ArgoX-nd managed
@@ -3113,7 +3227,7 @@ After=network.target
 Type=simple
 User=root
 EnvironmentFile=$CONFIG_DIR/cloudflared.env
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --protocol $CF_PROTOCOL run --token \${TUNNEL_TOKEN}
+ExecStart=${CF_BIN:-/usr/bin/cloudflared} tunnel --no-autoupdate --protocol $CF_PROTOCOL run
 Restart=on-failure
 RestartSec=5
 
@@ -3187,8 +3301,7 @@ if [[ "$SUB_MODE" == on ]]; then
   unlink_if_symlink "$INSTALL_DIR/sub-server.py"
   build_sub_server_py >"$INSTALL_DIR/sub-server.py"
   chmod 755 "$INSTALL_DIR/sub-server.py"
-  umask 077
-  cat >"$CONFIG_DIR/sub.env" <<EOF
+  atomic_cat "$CONFIG_DIR/sub.env" 600 <<EOF
 SUB_PORT=$SUB_PORT
 SUB_PATH=$SUB_PATH
 CLASH_SUB_PATH=$CLASH_SUB_PATH
@@ -3196,7 +3309,7 @@ SUB_FILE=$CONFIG_DIR/sub.txt
 CLASH_SERVE_FILE=$CONFIG_DIR/clash.yaml
 EOF
   apply_sub_perms on || die "订阅文件/目录权限设置失败（argo-sub 组读 750/640）"
-  cat >/etc/systemd/system/argo-node-sub.service <<EOF
+  atomic_cat /etc/systemd/system/argo-node-sub.service 644 <<EOF
 [Unit]
 Description=Argo Node Subscription Short Links
 # ArgoX-nd managed
@@ -3282,9 +3395,8 @@ if [[ "$SUB_MODE" == on ]]; then
   $DOMAIN  路径 /$CLASH_SUB_PATH  ->  http://localhost:$SUB_PORT
 "
 fi
-umask 077
 unlink_if_symlink "$SUMMARY"
-cat >"$SUMMARY" <<EOF
+atomic_cat "$SUMMARY" 600 <<EOF
 Argo 节点汇总（$(date '+%F %T')，脚本 v$SCRIPT_VERSION，无面板）
 Xray 版本:  $XRAY_VERSION
 节点域名:   $DOMAIN:443（经 Cloudflare Tunnel，本地只监听 127.0.0.1）
