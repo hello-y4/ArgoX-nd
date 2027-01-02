@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.18"
+SCRIPT_VERSION="0.3.19"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -75,12 +75,17 @@ done
 log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+# EXIT 统一回滚状态：die/ERR/INT/TERM 都经 EXIT；成功或正常取消不回滚，防重复
+INSTALL_ROLLBACK_ARMED=0
+INSTALL_SUCCEEDED=0
+INSTALL_ROLLBACK_DONE=0
+INSTALL_ERROR_LINE=""
 
 # 安装成功后清理残余：临时目录/下载文件、wget 副本、旧备份目录（不动汇总/Clash/证书/配置）
 cleanup_residuals() {
   # rm -rf 只允许 mktemp 临时目录（/tmp/tmp.*），防变量污染误删
   if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "$TMPDIR_WORK" ]]; then rm -rf "$TMPDIR_WORK"; fi
-  rm -f /tmp/install-argo-node.sh /tmp/install-argo-node.sh.[0-9]*
+  # 只清本进程 mktemp 记录的临时目录，不按通配名猜所有权
   log "已清理残余临时文件"
 }
 
@@ -813,10 +818,10 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
     >"$TMPDIR_WORK/warp-enroll-body.json"
   # enroll PATCH 同样不自动重试，失败回退直连，重跑复用/重注册
-  curl -fsS --connect-timeout 10 --max-time 20 -X PATCH "$base/reg/$reg_id" \
+  printf 'header = "Authorization: Bearer %s"\n' "$reg_token" \
+    | curl -fsS --connect-timeout 10 --max-time 20 -K - -X PATCH "$base/reg/$reg_id" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
-    -H "Authorization: Bearer $reg_token" \
     --data @"$TMPDIR_WORK/warp-enroll-body.json" \
     -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
   jq -n \
@@ -866,8 +871,11 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     local _name="$1"; shift
     local _out
     _scen_to=(); command -v timeout >/dev/null && _scen_to=(timeout 12)
-    _out="$(ASSUME_YES=1 "${_scen_to[@]}" bash "$0" --dry-run </dev/null 2>&1)" || {
-      warn "场景 $_name dry-run 失败"; printf '%s\n' "$_out" | tail -5 >&2; _scen_fail=1; return; }
+    local _rc=0
+    _out="$(ASSUME_YES=1 "${_scen_to[@]}" bash "$0" --dry-run </dev/null 2>&1)" || _rc=$?
+    if [[ "$_rc" != 0 ]] || grep -q '\[x\]' <<<"$_out"; then
+      warn "场景 $_name dry-run 失败（退出码 $_rc${_scen_to:+，124=超时}）"; printf '%s\n' "$_out" | tail -5 >&2; _scen_fail=1; return
+    fi
     local _want
     for _want in "$@"; do
       grep -qF "$_want" <<<"$_out" || { warn "场景 $_name 计划缺: $_want"; _scen_fail=1; }
@@ -1121,6 +1129,14 @@ if [[ "$SELF_TEST" == 1 ]]; then
   if grep -E 'curl.*-X (POST|PATCH)' "$0" | grep -q -- '--retr[y]'; then die "self-test 失败：WARP 注册不应自动重试"; fi
   grep -q "_scen_cleanup" "$0" || die "self-test 失败：场景测试应有 trap 清理"
   if grep -q 'echo cub[i]c' "$0"; then die "self-test 失败：BBR 读取失败不应猜值"; fi
+  grep -q "on_install_exit" "$0" || die "self-test 失败：EXIT 统一回滚入口缺失"
+  grep -q "INSTALL_ROLLBACK_DONE" "$0" || die "self-test 失败：回滚防重复缺失"
+  grep -q "RB_FAILURES" "$0" || die "self-test 失败：回滚失败清单缺失"
+  grep -q "external-cf-state" "$0" || die "self-test 失败：CF 外部修改记录缺失"
+  grep -q "external-dns-original" "$0" || die "self-test 失败：DNS 原记录备份缺失"
+  grep -q "argo_sub_policy=retain-if-created" "$0" || die "self-test 失败：argo-sub 保留策略未记录"
+  if grep -q 'install-argo-node.sh.\[0-9\]' "$0"; then die "self-test 失败：清理不应通配删临时文件"; fi
+  if grep -E 'curl.*Authorization: Bearer \$' "$0" >/dev/null; then die "self-test 失败：token 不应进 curl 命令行"; fi
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1202,18 +1218,28 @@ backup_bbr_prev() {
   fi
 }
 write_bbr_conf() {
+  local _cc _qd
+  _cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+  _qd="$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
+  if [[ -z "$_cc" || -z "$_qd" ]]; then
+    warn "读不到 BBR 原始运行参数（congestion/qdisc），跳过写入 BBR，避免改后无法可靠恢复"
+    return 1
+  fi
   backup_bbr_prev
   cat >"$BBR_CONF" <<SYSCTL_EOF
 $BBR_MARKER
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || true
+  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || { warn "BBR 配置已写但 sysctl 应用失败"; return 1; }
 }
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
-  write_bbr_conf
-  log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+  if write_bbr_conf; then
+    log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+  else
+    warn "BBR 未开启（见上方原因）"
+  fi
 }
 restore_bbr_prev() { # 还原 orig 文件/原始参数；只删带标记的脚本 conf；无记录且非脚本文件返回1不强行改
   local _did=0
@@ -1577,6 +1603,21 @@ ROLLBACK_FILES=(
   /etc/systemd/system/cloudflared.service /etc/cloudflared/config.yml
   /etc/sysctl.d/99-argo-node-bbr.conf
   "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt"
+  /etc/apt/sources.list.d/cloudflared.list
+  /etc/apt/sources.list.d/cloudflared.list.bak-argo
+  /run/systemd/system/argo-node.service /run/systemd/system/argo-node-sub.service
+  /run/systemd/system/argo-dispatch.service /run/systemd/system/argo-quick-tunnel.service
+  /run/systemd/system/cloudflared.service
+  /etc/systemd/system/multi-user.target.wants/argo-node.service
+  /etc/systemd/system/multi-user.target.wants/argo-node-sub.service
+  /etc/systemd/system/multi-user.target.wants/argo-dispatch.service
+  /etc/systemd/system/multi-user.target.wants/argo-quick-tunnel.service
+  /etc/systemd/system/multi-user.target.wants/cloudflared.service
+  /run/systemd/system/multi-user.target.wants/argo-node.service
+  /run/systemd/system/multi-user.target.wants/argo-node-sub.service
+  /run/systemd/system/multi-user.target.wants/argo-dispatch.service
+  /run/systemd/system/multi-user.target.wants/argo-quick-tunnel.service
+  /run/systemd/system/multi-user.target.wants/cloudflared.service
 )
 ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
 backup_rollback() {
@@ -1606,6 +1647,23 @@ backup_rollback() {
     echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" # 读失败留空，回滚跳过不猜值
     echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
   } >"$TMPDIR_WORK/rollback/sysctl-runtime"
+  # 外部系统修改记录：apt 源已进 manifest；cron 本脚本不改，只记录原状备查；
+  # argo-sub 若本次新建，失败/卸载保留（防 uid 复用），不自动删除。
+  {
+    echo "cloudflared_apt_source=manifest-managed"
+    echo "root_cron=not-modified-by-script"
+    echo "cron_service_enabled=$(systemctl is-enabled cron 2>/dev/null || echo not-found)"
+    echo "cron_service_active=$(systemctl is-active cron 2>/dev/null || echo inactive)"
+    if crontab -l >"$TMPDIR_WORK/rollback/root-crontab" 2>/dev/null; then
+      echo "root_crontab_present=1"
+    else
+      : >"$TMPDIR_WORK/rollback/root-crontab"; echo "root_crontab_present=0"
+    fi
+    id argo-sub >/dev/null 2>&1 && echo "argo_sub_preexisting=1" || echo "argo_sub_preexisting=0"
+    getent group argo-sub >/dev/null 2>&1 && echo "argo_sub_group_preexisting=1" || echo "argo_sub_group_preexisting=0"
+    echo "argo_sub_policy=retain-if-created"
+    echo "cloudflare_dns_and_ingress=recorded-before-change-if-cf-auto"
+  } >"$TMPDIR_WORK/rollback/external-changes.txt"
   log "完整状态快照已备份到临时目录（失败自动回滚含删新文件/还原权限与服务启用状态，成功自动清理）"
 }
 rollback_path_ok() { # 回滚删除/覆盖白名单：manifest 路径被污染时拒绝，避免误删
@@ -1617,75 +1675,198 @@ rollback_path_ok() { # 回滚删除/覆盖白名单：manifest 路径被污染�
     /etc/systemd/system/argo-dispatch.service|/etc/systemd/system/argo-quick-tunnel.service) return 0 ;;
     /etc/systemd/system/cloudflared.service|/etc/cloudflared/config.yml) return 0 ;;
     /etc/sysctl.d/99-argo-node-bbr.conf|"$SUMMARY"|"$CLASH_FILE") return 0 ;;
+    /etc/apt/sources.list.d/cloudflared.list|/etc/apt/sources.list.d/cloudflared.list.bak-argo) return 0 ;;
+    /run/systemd/system/argo-node.service|/run/systemd/system/argo-node-sub.service) return 0 ;;
+    /run/systemd/system/argo-dispatch.service|/run/systemd/system/argo-quick-tunnel.service) return 0 ;;
+    /run/systemd/system/cloudflared.service) return 0 ;;
+    /etc/systemd/system/multi-user.target.wants/argo-node.service|/etc/systemd/system/multi-user.target.wants/argo-node-sub.service) return 0 ;;
+    /etc/systemd/system/multi-user.target.wants/argo-dispatch.service|/etc/systemd/system/multi-user.target.wants/argo-quick-tunnel.service) return 0 ;;
+    /etc/systemd/system/multi-user.target.wants/cloudflared.service) return 0 ;;
+    /run/systemd/system/multi-user.target.wants/argo-node.service|/run/systemd/system/multi-user.target.wants/argo-node-sub.service) return 0 ;;
+    /run/systemd/system/multi-user.target.wants/argo-dispatch.service|/run/systemd/system/multi-user.target.wants/argo-quick-tunnel.service) return 0 ;;
+    /run/systemd/system/multi-user.target.wants/cloudflared.service) return 0 ;;
     *) return 1 ;;
   esac
 }
+restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配置 stdin
+  local _dir="$TMPDIR_WORK/rollback"
+  [[ -f "$_dir/external-cf-state" ]] || return 0
+  if [[ -z "${CF_API_TOKEN:-}" || -z "${CF_ACCOUNT_ID:-}" ]]; then
+    RB_FAILURES+=("Cloudflare 外部状态未恢复：回滚时无 API token/account")
+    return 0
+  fi
+  local _tid _created _eid
+  _tid="$(sed -n 's/^tunnel_id=//p' "$_dir/external-cf-state" | head -1)"
+  _created="$(sed -n 's/^tunnel_created=//p' "$_dir/external-cf-state" | head -1)"
+  _eid="$(sed -n 's/^dns_record_id=//p' "$_dir/external-cf-state" | head -1)"
+  _cf_rb() { # method path [datafile]
+    local _m="$1" _path="$2" _data="${3:-}"
+    if [[ -n "$_data" ]]; then
+      printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CF_API_TOKEN" \
+        | curl -fsS --connect-timeout 10 --max-time 30 -K - -X "$_m" --data @"$_data" \
+            "https://api.cloudflare.com/client/v4$_path" >/dev/null 2>&1
+    else
+      printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CF_API_TOKEN" \
+        | curl -fsS --connect-timeout 10 --max-time 30 -K - -X "$_m" \
+            "https://api.cloudflare.com/client/v4$_path" >/dev/null 2>&1
+    fi
+  }
+  if [[ -s "$_dir/external-dns-original.json" ]]; then
+    if [[ -n "$_eid" && -n "${CF_ZONE_ID:-}" ]]; then
+      _cf_rb PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$_dir/external-dns-original.json" \
+        || RB_FAILURES+=("Cloudflare DNS 原记录恢复失败: ${DOMAIN:-}")
+    else
+      RB_FAILURES+=("Cloudflare DNS 原记录未恢复：缺 record/zone id")
+    fi
+  elif [[ -f "$_dir/external-dns-created-id" ]]; then
+    local _new_eid; _new_eid="$(cat "$_dir/external-dns-created-id")"
+    if [[ -n "$_new_eid" && -n "${CF_ZONE_ID:-}" ]]; then
+      _cf_rb DELETE "/zones/$CF_ZONE_ID/dns_records/$_new_eid" \
+        || RB_FAILURES+=("Cloudflare 本次新建 DNS 记录删除失败: ${DOMAIN:-}")
+    fi
+  fi
+  if [[ -n "$_tid" && -s "$_dir/external-ingress-original.json" ]]; then
+    _cf_rb PUT "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$_tid/configurations" \
+      "$_dir/external-ingress-original.json" \
+      || RB_FAILURES+=("Cloudflare Tunnel ingress 原配置恢复失败")
+  fi
+  if [[ "$_created" == 1 && -n "$_tid" ]]; then
+    _cf_rb DELETE "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$_tid" \
+      || RB_FAILURES+=("Cloudflare 本次新建 Tunnel 删除失败（可能仍有连接）: $_tid")
+  fi
+}
 restore_rollback() {
   [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
+  RB_FAILURES=()
   local i exists mode f
   while IFS=$'\t' read -r i exists mode f; do
     if ! rollback_path_ok "$f"; then
-      warn "回滚跳过白名单外路径: ${f:-<空>}"
+      RB_FAILURES+=("跳过白名单外路径: ${f:-<空>}")
       continue
     fi
     if [[ "$exists" == 1 ]]; then
-      mkdir -p "$(dirname "$f")"
-      [[ -L "$TMPDIR_WORK/rollback/$i" ]] && rm -f "$f" # 原为链接 unit，先删再还原链接本身
-      cp -a "$TMPDIR_WORK/rollback/$i" "$f" || true
-      [[ "$mode" != "-" ]] && chmod "$mode" "$f" 2>/dev/null || true
+      mkdir -p "$(dirname "$f")" || { RB_FAILURES+=("建目录失败: $(dirname "$f")"); continue; }
+      if [[ -L "$TMPDIR_WORK/rollback/$i" || -L "$f" ]]; then
+        rm -f "$f" || { RB_FAILURES+=("删现文件/链接失败: $f"); continue; }
+      fi
+      if [[ ! -e "$TMPDIR_WORK/rollback/$i" && ! -L "$TMPDIR_WORK/rollback/$i" ]]; then
+        RB_FAILURES+=("备份文件缺失: $f"); continue
+      fi
+      cp -a "$TMPDIR_WORK/rollback/$i" "$f" || { RB_FAILURES+=("文件恢复失败: $f"); continue; }
+      if [[ "$mode" != "-" ]]; then
+        chmod "$mode" "$f" 2>/dev/null || RB_FAILURES+=("权限恢复失败: $f ($mode)")
+      fi
     else
-      rm -f "$f"
+      rm -f "$f" || RB_FAILURES+=("删除本次新文件失败: $f")
     fi
   done <"$TMPDIR_WORK/rollback/manifest"
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  # 系统参数类：恢复 BBR 内核运行参数
+  systemctl daemon-reload >/dev/null 2>&1 || RB_FAILURES+=("systemctl daemon-reload 失败")
   if [[ -f "$TMPDIR_WORK/rollback/sysctl-runtime" ]]; then
     local _cc _qd
     _cc="$(sed -n 's/^tcp_congestion_control=//p' "$TMPDIR_WORK/rollback/sysctl-runtime" | head -1)"
     _qd="$(sed -n 's/^default_qdisc=//p' "$TMPDIR_WORK/rollback/sysctl-runtime" | head -1)"
-    [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
-    [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
+    if [[ -n "$_cc" ]]; then
+      sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 \
+        || RB_FAILURES+=("BBR congestion 运行值恢复失败: $_cc")
+    fi
+    if [[ -n "$_qd" ]]; then
+      sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 \
+        || RB_FAILURES+=("BBR qdisc 运行值恢复失败: $_qd")
+    fi
   fi
   if [[ -f "$TMPDIR_WORK/rollback/services" ]]; then
-    local svc state active
+    local svc state active frag _linkdir
+    _rb_systemctl() {
+      local _desc="$1"; shift
+      systemctl "$@" >/dev/null 2>&1 || RB_FAILURES+=("systemd 恢复失败: $_desc")
+    }
     while IFS=$'\t' read -r svc state active frag; do
       case "$state" in
-        enabled) systemctl enable "$svc" >/dev/null 2>&1 || true ;;
-        enabled-runtime) systemctl enable --runtime "$svc" >/dev/null 2>&1 || true ;;
-        disabled) systemctl disable "$svc" >/dev/null 2>&1 || true ;;
-        masked) systemctl mask "$svc" >/dev/null 2>&1 || true ;;
-        masked-runtime) systemctl mask --runtime "$svc" >/dev/null 2>&1 || true ;;
+        enabled) _rb_systemctl "$svc enable" enable "$svc" ;;
+        enabled-runtime) _rb_systemctl "$svc enable --runtime" enable --runtime "$svc" ;;
+        disabled) _rb_systemctl "$svc disable" disable "$svc" ;;
+        masked) _rb_systemctl "$svc mask" mask "$svc" ;;
+        masked-runtime) _rb_systemctl "$svc mask --runtime" mask --runtime "$svc" ;;
         linked|linked-runtime)
-          # 按快照 FragmentPath 重建链接关系（linked 在 /etc，linked-runtime 在 /run）
           _linkdir=/etc/systemd/system; [[ "$state" == linked-runtime ]] && _linkdir=/run/systemd/system
+          if [[ "$state" == linked ]]; then
+            rm -f "/run/systemd/system/$svc.service" || RB_FAILURES+=("删 runtime 残留链接失败: $svc")
+          else
+            rm -f "/etc/systemd/system/$svc.service" || RB_FAILURES+=("删持久残留链接失败: $svc")
+          fi
           if [[ -n "${frag:-}" && -f "$frag" && "$frag" != "$_linkdir/$svc.service" ]]; then
-            mkdir -p "$_linkdir"; ln -sfn "$frag" "$_linkdir/$svc.service" 2>/dev/null || true
+            mkdir -p "$_linkdir" || RB_FAILURES+=("建链接目录失败: $_linkdir")
+            ln -sfn "$frag" "$_linkdir/$svc.service" 2>/dev/null \
+              || RB_FAILURES+=("linked 链接重建失败: $svc -> $frag")
+          elif [[ ! -L "$_linkdir/$svc.service" ]]; then
+            RB_FAILURES+=("linked 原链接未恢复（FragmentPath 不可用）: $svc")
           fi ;;
-        not-found) systemctl disable "$svc" >/dev/null 2>&1 || true; rm -f "/etc/systemd/system/multi-user.target.wants/$svc.service" ;; # 原不存在，清残留启用链接
-        static|indirect|generated|transient|bad) : ;; # 无启用链接可恢复
-        *) : ;;
+        not-found)
+          _rb_systemctl "$svc disable（原不存在）" disable "$svc"
+          rm -f "/etc/systemd/system/multi-user.target.wants/$svc.service" \
+                "/run/systemd/system/multi-user.target.wants/$svc.service" \
+            || RB_FAILURES+=("清残留启用链接失败: $svc") ;;
+        static|indirect|generated|transient|bad)
+          RB_FAILURES+=("systemd 状态 $state 无完整恢复策略，已恢复 unit 文件: $svc") ;;
+        *) RB_FAILURES+=("systemd 未知启用状态 $state，未恢复: $svc") ;;
       esac
-      # 服务状态类：恢复 active 状态（含 cloudflared）
-      if [[ "$active" == active ]]; then
-        systemctl restart "$svc" >/dev/null 2>&1 || true
-      elif [[ "$active" == inactive || "$active" == failed ]]; then
-        # failed 无法精确还原（systemd 无此操作），停服务近似 inactive
-        systemctl stop "$svc" >/dev/null 2>&1 || true
-      fi
+      case "$active" in
+        active) _rb_systemctl "$svc restart（恢复 active）" restart "$svc" ;;
+        inactive) _rb_systemctl "$svc stop（恢复 inactive）" stop "$svc" ;;
+        failed)
+          _rb_systemctl "$svc stop（failed 近似 inactive）" stop "$svc"
+          RB_FAILURES+=("systemd failed 状态无法精确还原，已停服务: $svc") ;;
+        activating)
+          _rb_systemctl "$svc restart（activating 近似 active）" restart "$svc"
+          RB_FAILURES+=("systemd activating 状态无法精确还原，已重启: $svc") ;;
+        deactivating)
+          _rb_systemctl "$svc stop（deactivating 近似 inactive）" stop "$svc"
+          RB_FAILURES+=("systemd deactivating 状态无法精确还原，已停服务: $svc") ;;
+        *) RB_FAILURES+=("systemd 未知运行状态 $active，未恢复: $svc") ;;
+      esac
     done <"$TMPDIR_WORK/rollback/services"
   fi
+  restore_external_cf
+  if [[ -f "$TMPDIR_WORK/rollback/external-changes.txt" ]] \
+     && grep -q '^argo_sub_preexisting=0$' "$TMPDIR_WORK/rollback/external-changes.txt" \
+     && id argo-sub >/dev/null 2>&1; then
+    warn "argo-sub 为本次新建系统用户，按策略保留（防 uid 复用），未随回滚删除"
+  fi
+  if (( ${#RB_FAILURES[@]} > 0 )); then
+    warn "回滚未完全成功，失败清单（${#RB_FAILURES[@]} 项）："
+    local _x; for _x in "${RB_FAILURES[@]}"; do warn "  - $_x"; done
+    return 1
+  fi
+  return 0
 }
-on_install_error() {
-  warn "脚本在第 $1 行出错，已停止"
-  if restore_rollback; then warn "已回滚完整状态快照（文件/权限/服务 enabled+active/BBR 运行参数）"; fi
-  if [[ "${EXISTING:-0}" == 1 ]]; then
-    warn "尝试恢复旧服务 argo-node / argo-node-sub"
-    systemctl restart argo-node argo-node-sub >/dev/null 2>&1 || true
+on_install_error() { # $1=退出码
+  warn "安装异常退出（退出码 ${1:-1}${INSTALL_ERROR_LINE:+，出错行 $INSTALL_ERROR_LINE}），开始回滚"
+  if restore_rollback; then
+    warn "已回滚完整状态快照（文件/权限/服务/BBR 运行参数/外部记录）"
+  else
+    warn "回滚有失败项（见上方清单），请按清单手动处理"
   fi
   warn "修复后直接重跑即可"
 }
-trap 'on_install_error $LINENO' ERR
+on_install_exit() {
+  local _rc=$?
+  trap - EXIT INT TERM ERR
+  set +e
+  if [[ "${INSTALL_ROLLBACK_ARMED:-0}" == 1 && "${INSTALL_SUCCEEDED:-0}" != 1 \
+        && "${INSTALL_ROLLBACK_DONE:-0}" != 1 && "$_rc" != 0 ]]; then
+    INSTALL_ROLLBACK_DONE=1
+    on_install_error "$_rc"
+  fi
+  CF_API_TOKEN=""; TUNNEL_TOKEN=""
+  if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "${TMPDIR_WORK:-}" ]]; then rm -rf "$TMPDIR_WORK"; fi
+  exit "$_rc"
+}
 backup_rollback
+INSTALL_ROLLBACK_ARMED=1
+trap 'INSTALL_ERROR_LINE=$LINENO' ERR
+trap on_install_exit EXIT
+trap 'warn "收到 SIGINT，停止安装"; exit 130' INT
+trap 'warn "收到 SIGTERM，停止安装"; exit 143' TERM
 
 # 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留（快照之后，失败可恢复启用状态）
 if [[ "$TUNNEL_MODE" == fixed ]]; then
@@ -1725,8 +1906,11 @@ apt-get install -y -o Dpkg::Options::=--force-confold curl wget unzip jq python3
 BBR_MODE="${BBR_MODE:-on}"
 case "$BBR_MODE" in on|off) ;; *) die "BBR_MODE 只能是 on/off" ;; esac
 if [[ "$BBR_MODE" == on ]]; then
-  write_bbr_conf
-  log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+  if write_bbr_conf; then
+    log "BBR 已开启（当前 $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo 未知)）"
+  else
+    warn "BBR 未开启，继续安装节点"
+  fi
 else
   if bbr_conf_is_ours || [[ -f /etc/argo-node/bbr-conf-orig.txt || -f /etc/argo-node/bbr-prev.txt ]]; then
     restore_bbr_prev || warn "无 BBR 原始记录，不改当前参数"
@@ -1867,7 +2051,7 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
         "https://api.cloudflare.com/client/v4$path"
     fi
   }
-  TUNNEL_ID=""; _tunnel_ok=0
+  TUNNEL_ID=""; _tunnel_ok=0; _tunnel_created=0
   if [[ -n "$EXISTING_TUNNEL_ID" ]]; then
     # 复用已有 Tunnel：只核对存在且为远程管理，不新建、不取 token、不重注册
     _tinfo="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$EXISTING_TUNNEL_ID" 2>/dev/null || true)"
@@ -1891,6 +2075,7 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
         >"$TMPDIR_WORK/tunnel.json"
       TUNNEL_ID="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null \
         | jq -r '.result.id // empty' 2>/dev/null || true)"
+      [[ -n "$TUNNEL_ID" ]] && _tunnel_created=1
     fi
     if [[ -z "$TUNNEL_ID" ]]; then
       warn "Tunnel 创建/查找失败（token 缺 Cloudflare Tunnel Edit 权限？），回退手动清单"
@@ -1906,9 +2091,14 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
   fi
   if [[ "$_tunnel_ok" == 1 ]]; then
     _routes_ok=0; _dns_ok=0
+    # 外部修改前记录：原 ingress / 原 DNS / Tunnel 是否本次新建，失败回滚据此恢复
+    _orig_cfg="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" 2>/dev/null || true)"
+    if [[ -n "$_orig_cfg" ]]; then
+      jq -c '{config:{ingress:(.result.config.ingress // [])}}' <<<"$_orig_cfg" \
+        >"$TMPDIR_WORK/rollback/external-ingress-original.json" 2>/dev/null || true
+    fi
     if [[ "$REUSED_TUNNEL" == 1 ]]; then
-      _cur="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel/$TUNNEL_ID/configurations" 2>/dev/null \
-        | jq -c '.result.config.ingress // []' 2>/dev/null || true)"
+      _cur="$(jq -c '.result.config.ingress // []' <<<"$_orig_cfg" 2>/dev/null || true)"
       if [[ -n "$_cur" ]]; then
         printf '%s' "$_cur" | merge_ingress_json >"$TMPDIR_WORK/ingress.json"
       else
@@ -1925,8 +2115,17 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
     else
       warn "Tunnel 路由写入失败，稍后在面板手动加公共主机名"
     fi
-    _eid="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null \
-      | jq -r '.result[0].id // empty' 2>/dev/null || true)"
+    _dns_resp="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null || true)"
+    _eid="$(jq -r '.result[0].id // empty' <<<"$_dns_resp" 2>/dev/null || true)"
+    if [[ -n "$_eid" ]]; then
+      jq -c '.result[0] | {type,name,content,ttl,proxied}' <<<"$_dns_resp" \
+        >"$TMPDIR_WORK/rollback/external-dns-original.json" 2>/dev/null || true
+    fi
+    {
+      echo "tunnel_id=$TUNNEL_ID"
+      echo "tunnel_created=${_tunnel_created:-0}"
+      echo "dns_record_id=$_eid"
+    } >"$TMPDIR_WORK/rollback/external-cf-state"
     jq -n --arg name "$DOMAIN" --arg target "$TUNNEL_ID.cfargotunnel.com" \
       '{type:"CNAME",name:$name,content:$target,ttl:1,proxied:true}' \
       >"$TMPDIR_WORK/cname.json"
@@ -1934,8 +2133,11 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       cf_api PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$TMPDIR_WORK/cname.json" \
         2>/dev/null | jq -e '.success' >/dev/null 2>&1 && _dns_ok=1
     else
-      cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$TMPDIR_WORK/cname.json" \
-        2>/dev/null | jq -e '.success' >/dev/null 2>&1 && _dns_ok=1
+      _dns_new="$(cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$TMPDIR_WORK/cname.json" 2>/dev/null || true)"
+      if jq -e '.success' <<<"$_dns_new" >/dev/null 2>&1; then
+        _dns_ok=1
+        jq -r '.result.id // empty' <<<"$_dns_new" >"$TMPDIR_WORK/rollback/external-dns-created-id"
+      fi
     fi
     if [[ "$_dns_ok" == 1 ]]; then
       log "CNAME 已写：$DOMAIN -> $TUNNEL_ID.cfargotunnel.com（橙云）"
@@ -1948,7 +2150,7 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       warn "全自动未完全成功，按装完打印的清单手动补齐"
     fi
   fi
-  CF_API_TOKEN=""
+  # CF_API_TOKEN 保留在内存至 EXIT：后续 die 回滚恢复 DNS/ingress 需要，EXIT 时清除
 fi
 if [[ "$TUNNEL_MODE" == quick ]]; then
   _routes=""
@@ -2266,4 +2468,5 @@ fi
 ui_line
 warn "节点本地端口不用放行安全组；域名不要加 Access（客户端过不了登录），靠随机路径 + UUID 保护"
 
+INSTALL_SUCCEEDED=1
 cleanup_residuals
