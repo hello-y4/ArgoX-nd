@@ -1,65 +1,35 @@
 #!/usr/bin/env bash
-# =============================================================================
-# Argo 节点一键脚本（ArgoX-nd，纯 Xray-core 无面板版）
+# ArgoX-nd：纯 Xray-core 无面板 Argo 节点一键脚本
+# 节点 VLESS+WebSocket / VLESS+XHTTP（可单选或全选），只监听 127.0.0.1，
+# 经 Cloudflare Tunnel 暴露，客户端连域名 443 + TLS；不需证书/REALITY/Hy2。
+# 出口默认 warp-masque（可询问选直连；直连 Cloudflare 注册 WARP 设备，
+# 注册复用存 /etc/argo-node/warp-reg.json，失败回退直连）；完整路由 9 条，
+# Geodata 每天 04:00 自动更新。内置订阅短链（v2rayN / Clash，经 Tunnel
+# 路由暴露）。汇总 /usr/ArgoX-nd-summary.txt，Clash /usr/ArgoX-nd-clash.yaml。
 #
-#   节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1
-#   本地端口，经 Cloudflare Tunnel（Argo）暴露，客户端连域名 443 + TLS。
-#   不需要证书、不需要 REALITY/Hy2，节点端口不对外开放。
-#   出口默认 warp-masque（可询问选直连；脚本直连 Cloudflare 注册 WARP
-#   设备，注册复用存 /etc/argo-node/warp-reg.json，失败回退直连）；
-#   完整路由 9 条，Geodata 每天 04:00 自动更新（Loyalsoldier）。
-#   装完打印订阅：v2rayN 链接 + Clash/Mihomo 完整配置（含分流规则），
-#   并内置订阅短链服务（本地端口，同样经 Tunnel 路由暴露）。
-#   汇总写 /usr/ArgoX-nd-summary.txt（600），
-#   Clash 配置写 /usr/ArgoX-nd-clash.yaml。
+# 用法：sudo bash install-argo-node.sh（交互）/ --dry-run（只打印计划）
+#       bash install-argo-node.sh --self-test | --self-test-scenarios
+#       bash install-argo-node.sh --self-test-warp | --self-test-lifecycle
 #
-# 用法：
-#   sudo bash install-argo-node.sh            # 交互输入
-#   sudo bash install-argo-node.sh --dry-run  # 只打印计划
-#   bash install-argo-node.sh --self-test     # 本地自检（需 jq）
-#   bash install-argo-node.sh --self-test-scenarios  # dry-run 矩阵 + 订阅本地实测
+# 环境变量（回车用默认）：CF_PROTOCOL=http2|quic TUNNEL_MODE=fixed|quick
+#   DOMAIN（固定模式必填） DISPATCH_PORT=10000 NODE_MODE=both|ws|xhttp
+#   CF_API_TOKEN（全自动，Zone Read+DNS Edit+Tunnel Edit，隐藏输入不记录；
+#     回车跳过则手动） CF_ACCOUNT_ID/CF_ZONE_ID（不填自动推导）
+#   TUNNEL_NAME=ArgoX-nd-<域名> TUNNEL_TOKEN（手动模式，隐藏输入）
+#   WS_PORT=10001 XHTTP_PORT=10002 WS_PATH/XHTTP_PATH（默认随机 16 位）
+#   WARP_MODE=warp-masque|direct ROUTING_MODE=full|none XRAY_VERSION=latest
+#   SUB_MODE=on|off BBR_MODE=on|off SUB_PORT=10003
+#   SUB_PATH（回车随机） CLASH_SUB_PATH（默认 <SUB_PATH>-clash） ASSUME_YES=1
 #
-# 环境变量：
-#   CF_PROTOCOL   cloudflared 协议 quic | http2，默认 http2
-#   TUNNEL_MODE   fixed | quick，默认 fixed（quick=临时隧道 trycloudflare，
-#                 不用域名/token，域名随机生成，服务重启会变）
-#   DOMAIN        节点域名（固定模式必填，Tunnel 公共主机名）
-#   DISPATCH_PORT 临时模式路径分流端口，默认 10000（只监听 127.0.0.1）
-#   CF_API_TOKEN  固定模式全自动（隐藏输入，不记录不打印；权限 Zone Read
-#                 + DNS Edit + Tunnel Edit；回车跳过则手动建 Tunnel）
-#   CF_ACCOUNT_ID / CF_ZONE_ID  可选，不填由 token 查域名自动推导
-#   TUNNEL_NAME   全自动建的 Tunnel 名，默认 ArgoX-nd-<节点域名>
-#   TUNNEL_TOKEN  手动模式的 Tunnel token（隐藏输入；不填则跳过 cloudflared
-#                 注册，自己装好后脚本打印的路由照样能用）
-#   NODE_MODE     both | ws | xhttp，默认 both（菜单可选单节点）
-#   WS_PORT       WS 本地端口，默认 10001（只监听 127.0.0.1）
-#   XHTTP_PORT    XHTTP 本地端口，默认 10002（只监听 127.0.0.1）
-#   WS_PATH       WS 路径（默认随机 16 位，可预设）
-#   XHTTP_PATH    XHTTP 路径（默认随机 16 位，可预设）
-#   WARP_MODE     出口 warp-masque | direct（直连），默认 warp-masque
-#   ROUTING_MODE  full | none，默认 full
-#   XRAY_VERSION  默认 latest，可填 v26.12.22
-#   SUB_MODE      订阅短链服务 on | off，默认 on
-#   BBR_MODE      BBR on | off，默认 on
-#   SUB_PORT      订阅本地端口，默认 10003
-#   SUB_PATH      v2rayN 短链路径（自定义 / 回车随机 16 位）
-#   CLASH_SUB_PATH Clash 短链路径（自定义 / 回车默认 <SUB_PATH>-clash）
-#   ASSUME_YES    1 = 跳过确认
-#
-# 固定模式给了 CF API token 就全自动：本机已有 cloudflared 在跑则复用
-# 已有 Tunnel（不新建、不重注册，只把 Argo 路由合并进其 ingress 并保留
-# 原有路由，DNS 指向已有 Tunnel）；没有才建 Tunnel + 路径路由 + CNAME +
-# 注册 cloudflared。任一步失败回退手动，装完打印路由清单照着填。
-#
-# 供应链校验边界（不夸大）：系统包走 apt 发行版签名校验；Xray 的
-# .dgst、Geodata 的 .sha256sum、cloudflared release 说明里的 SHA256
-# 都与安装包来自同一发布渠道，只能证明下载完整性/防损坏与防传输篡改，
-# 不是独立签名、不能独立证明发布者身份（上游未提供可离线验证的独立
-# 签名材料时不编造）。HTTPS 证书校验不关闭；校验和不匹配一律停装。
-# =============================================================================
+# 固定模式给 CF API token 就全自动：本机已有 cloudflared 在跑则复用已有
+# Tunnel（不新建、不重注册，只合并 Argo 路由并保留原有路由，DNS 指向已有
+# Tunnel）；没有才建 Tunnel + 路径路由 + CNAME + 注册。任一步失败回退手动。
+# 供应链边界：Xray .dgst / Geodata .sha256sum / cloudflared release SHA256
+# 与安装包同渠道，只证明下载完整性、非独立签名；HTTPS 校验不关闭，
+# 校验和不匹配一律停装。系统包走 apt 发行版签名。
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.30"
+SCRIPT_VERSION="0.3.31"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -72,7 +42,7 @@ for arg in "$@"; do
     --self-test-warp) SELF_TEST_WARP=1 ;;
     --self-test-scenarios) SELF_TEST_SCENARIOS=1 ;;
     --self-test-lifecycle) SELF_TEST_LIFECYCLE=1 ;;
-    -h|--help) sed -n '2,49p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "未知参数: $arg（--help 查看用法）" >&2; exit 2 ;;
   esac
 done
@@ -99,14 +69,6 @@ INSTALL_ROLLBACK_ARMED=0
 INSTALL_SUCCEEDED=0
 INSTALL_ROLLBACK_DONE=0
 INSTALL_ERROR_LINE=""
-
-# 安装成功后清理残余：临时目录/下载文件、wget 副本、旧备份目录（不动汇总/Clash/证书/配置）
-cleanup_residuals() {
-  # rm -rf 只允许 mktemp 临时目录（/tmp/tmp.*），防变量污染误删
-  if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "$TMPDIR_WORK" ]]; then rm -rf "$TMPDIR_WORK"; fi
-  # 只清本进程 mktemp 记录的临时目录，不按通配名猜所有权
-  log "已清理残余临时文件"
-}
 
 # 交互界面配色（非终端输出时自动关闭，不污染日志）
 if [[ -t 1 ]]; then
@@ -137,7 +99,6 @@ rand_alnum() { # $1=长度（/dev/urandom 拒绝采样消模偏差，路径当�
   done
   printf '%s' "$out"
 }
-rand_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
 
 INSTALL_DIR="/usr/local/argo-node"
 CONFIG_DIR="/etc/argo-node"
@@ -145,46 +106,6 @@ SUMMARY="/usr/ArgoX-nd-summary.txt"
 CLASH_FILE="/usr/ArgoX-nd-clash.yaml"
 
 # ---------- 配置生成（self-test 与正式运行共用，依赖全局变量） ----------
-build_routing_rules() { # $1=出口标签 warp-masque|direct
-  jq -n --arg exit "$1" '
-  [
-    {type: "field", comment: "拦截53,853端口",
-     ip: ["geoip:cn"], port: "53,853", network: "tcp,udp",
-     outboundTag: "blocked"},
-    {type: "field", comment: "拦截国内DNS",
-     domain: ["geosite:category-httpdns-cn"], outboundTag: "blocked"},
-    {type: "field", comment: "拦截私有 IP",
-     ip: ["geoip:private"], outboundTag: "blocked"},
-    {type: "field", comment: "拦截广告",
-     domain: ["geosite:category-ads-all"], outboundTag: "blocked"},
-    {type: "field", comment: "拦截 BT 下载",
-     protocol: ["bittorrent"], outboundTag: "blocked"},
-    {type: "field", comment: "国内域名直连",
-     domain: ["geosite:cn", "regexp:.*\\.cn$"], outboundTag: "direct"},
-    {type: "field", comment: "国内IP直连",
-     ip: ["geoip:cn"], outboundTag: "direct"},
-    {type: "field",
-     comment: (if $exit == "warp-masque" then "语音/STUN 走 WARP" else "语音/STUN 直连" end),
-     network: "udp", port: "3478,5349,19302-19309", outboundTag: $exit},
-    {type: "field",
-     comment: (if $exit == "warp-masque" then "兜底走 WARP" else "兜底直连" end),
-     network: "tcp,udp", outboundTag: $exit}
-  ]'
-}
-
-build_geodata_config() {
-  jq -n '{
-    cron: "0 4 * * *",
-    assets: [
-      {url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat",
-       file: "geoip.dat"},
-      {url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat",
-       file: "geosite.dat"}
-    ]
-  }'
-}
-
-
 # 由 WARP 注册结果 JSON 生成 warp-masque 出站（$1=注册结果文件）
 build_warp_outbound() {
   jq '
@@ -221,10 +142,32 @@ build_xray_config() {
     --argjson wsPort "${WS_PORT:-10001}" --argjson xhttpPort "${XHTTP_PORT:-10002}" \
     --argjson needWs "${NEED_WS:-1}" --argjson needXhttp "${NEED_XHTTP:-1}" \
     --argjson warpOutbounds "$warp_json" \
-    --argjson rules "$(build_routing_rules "$EXIT_TAG")" \
-    --argjson geodata "$(build_geodata_config)" \
+    --arg exit "$EXIT_TAG" \
     --arg routingMode "$ROUTING_MODE" '
-  {
+  [
+    {type: "field", comment: "拦截53,853端口",
+     ip: ["geoip:cn"], port: "53,853", network: "tcp,udp",
+     outboundTag: "blocked"},
+    {type: "field", comment: "拦截国内DNS",
+     domain: ["geosite:category-httpdns-cn"], outboundTag: "blocked"},
+    {type: "field", comment: "拦截私有 IP",
+     ip: ["geoip:private"], outboundTag: "blocked"},
+    {type: "field", comment: "拦截广告",
+     domain: ["geosite:category-ads-all"], outboundTag: "blocked"},
+    {type: "field", comment: "拦截 BT 下载",
+     protocol: ["bittorrent"], outboundTag: "blocked"},
+    {type: "field", comment: "国内域名直连",
+     domain: ["geosite:cn", "regexp:.*\\.cn$"], outboundTag: "direct"},
+    {type: "field", comment: "国内IP直连",
+     ip: ["geoip:cn"], outboundTag: "direct"},
+    {type: "field",
+     comment: (if $exit == "warp-masque" then "语音/STUN 走 WARP" else "语音/STUN 直连" end),
+     network: "udp", port: "3478,5349,19302-19309", outboundTag: $exit},
+    {type: "field",
+     comment: (if $exit == "warp-masque" then "兜底走 WARP" else "兜底直连" end),
+     network: "tcp,udp", outboundTag: $exit}
+  ] as $rules
+  | {
     log: {loglevel: "warning"},
     inbounds: (
       (if $needWs == 1 then [{
@@ -263,7 +206,12 @@ build_xray_config() {
               else [$rules[-1]] end)
     }
   }
-  + (if $routingMode == "full" then {geodata: $geodata} else {} end)'
+  + (if $routingMode == "full" then {geodata: {
+      cron: "0 4 * * *",
+      assets: [
+        {url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geoip.dat", file: "geoip.dat"},
+        {url: "https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat", file: "geosite.dat"}
+      ]}} else {} end)'
 }
 
 # 优选地址：server 用优选域名，SNI/Host 仍为隧道域名
@@ -333,7 +281,6 @@ EOF
 # Mihomo 规则配置（ArgoX-nd 脚本生成，节点在文件开头 proxies）
 # 建议：使用 Mihomo / Clash.Meta 内核；旧版 Clash 不保证兼容
 # ============================================================
-
 # -------------------- 基础设置 --------------------
 mixed-port: 7890
 allow-lan: false
@@ -345,7 +292,6 @@ tcp-concurrent: true
 unified-delay: true
 keep-alive-idle: 600
 keep-alive-interval: 30
-
 # Geo 数据库
 geodata-mode: true
 geox-url:
@@ -353,7 +299,6 @@ geox-url:
   geosite: "https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geosite.dat"
 geo-auto-update: true
 geo-update-interval: 24
-
 # -------------------- TUN（默认关闭，由客户端管理） --------------------
 tun:
   enable: false
@@ -364,7 +309,6 @@ tun:
   auto-route: true
   auto-detect-interface: true
   strict-route: true
-
 # -------------------- 流量嗅探 --------------------
 sniffer:
   enable: true
@@ -388,12 +332,10 @@ sniffer:
   skip-domain:
     - "Mijia Cloud"
     - "+.push.apple.com"
-
 # -------------------- 配置持久化 --------------------
 profile:
   store-selected: true
   store-fake-ip: true
-
 # -------------------- DNS 分流 --------------------
 dns:
   enable: true
@@ -402,7 +344,6 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   fake-ip-filter-mode: blacklist
-
   # 仅排除确实需要真实地址/本地解析的域名，避免大范围排除影响 Fake-IP
   fake-ip-filter:
     - "+.lan"
@@ -416,22 +357,18 @@ dns:
     - captive.apple.com
     - www.msftconnecttest.com
     - dns.msftncsi.com
-
   # DNS 引导解析：必须使用 IP，避免 DoH 域名自身出现解析循环
   default-nameserver:
     - 223.5.5.5
     - 119.29.29.29
-
   # 默认及国内域名 DNS
   nameserver:
     - "https://dns.alidns.com/dns-query"
     - "https://doh.pub/dns-query"
-
   # 代理节点服务器域名解析，使用国内 DNS，避免节点域名解析依赖代理本身
   proxy-server-nameserver:
     - "https://dns.alidns.com/dns-query"
     - "https://doh.pub/dns-query"
-
   # 域名级 DNS 策略：优先级高于 nameserver / fallback
   nameserver-policy:
     "geosite:private":
@@ -442,7 +379,6 @@ dns:
     "geosite:geolocation-!cn":
       - "https://1.1.1.1/dns-query#🚀 节点选择"
       - "https://8.8.8.8/dns-query#🚀 节点选择"
-
   # 国内 DNS 结果异常时的备用解析；海外域名已由上面的 policy 指定代理 DNS
   fallback:
     - "https://1.1.1.1/dns-query#🚀 节点选择"
@@ -455,7 +391,6 @@ dns:
       - 127.0.0.1/32
       - 100.64.0.0/10
       - 240.0.0.0/4
-
 # -------------------- 代理策略组 --------------------
 proxy-groups:
   # 主选择组：自动、故障转移、手动三种方式
@@ -465,7 +400,6 @@ proxy-groups:
       - "♻️ 自动选择"
       - "⚡ 故障转移"
       - "🎯 手动选择"
-
   # 自动测速：只纳入实际节点，排除策略组及订阅信息节点
   - name: "♻️ 自动选择"
     type: url-test
@@ -475,7 +409,6 @@ proxy-groups:
     interval: 600
     tolerance: 80
     lazy: true
-
   # 故障转移：按节点顺序选择可用节点
   - name: "⚡ 故障转移"
     type: fallback
@@ -484,20 +417,17 @@ proxy-groups:
     url: "https://www.gstatic.com/generate_204"
     interval: 600
     lazy: true
-
   # 手动选择：便于排查单个节点问题
   - name: "🎯 手动选择"
     type: select
     include-all: true
     exclude-filter: '(?i)^(?:🚀|♻️|⚡|🎯|🐟)|.*(?:direct|套餐|剩余|流量|过期|官网|重置).*'
-
   # 最终兜底：默认代理，也允许用户手动直连
   - name: "🐟 漏网之鱼"
     type: select
     proxies:
       - "🚀 节点选择"
       - DIRECT
-
 # -------------------- 分流规则（自上而下匹配） --------------------
 rules:
   # 私有网络优先直连
@@ -506,37 +436,29 @@ rules:
   - IP-CIDR6,::1/128,DIRECT,no-resolve
   - IP-CIDR6,fc00::/7,DIRECT,no-resolve
   - IP-CIDR6,fe80::/10,DIRECT,no-resolve
-  
   # WebRTC 常见 STUN/TURN 端口拦截；不能单独保证所有 WebRTC 变体均被阻断
   - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT
   - AND,((NETWORK,UDP),(DST-PORT,19302-19309)),REJECT
   - AND,((NETWORK,TCP),(DST-PORT,3478)),REJECT
   - AND,((NETWORK,TCP),(DST-PORT,5349)),REJECT
-
   # 指定域名直连
   - DOMAIN-SUFFIX,apple.com,DIRECT
   - DOMAIN-SUFFIX,microsoft.com,DIRECT
-  
   # 避免被国内规则集误判直连
   - DOMAIN-SUFFIX,browserleaks.com,🚀 节点选择
-  
-
   # 国内域名 / 国内 IP 直连
   - GEOSITE,cn,DIRECT
   - GEOSITE,geolocation-cn,DIRECT
   - GEOSITE,category-ai-cn,DIRECT
   - GEOSITE,category-bank-cn,DIRECT
   - GEOIP,cn,DIRECT,no-resolve
-  
   #阻断 UDP|端口443 
   - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT
-
   # 国外 AI、常见受限站点及非中国区域走代理
   - GEOSITE,category-ai-!cn,🚀 节点选择
   - GEOSITE,gfw,🚀 节点选择
   - GEOSITE,geolocation-!cn,🚀 节点选择
-  
   # 未命中规则的流量进入兜底组
   - MATCH,🐟 漏网之鱼
 YAML
@@ -588,6 +510,8 @@ detect_existing_tunnel_id() {
   local uuid_re='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
   local f id tok ids="" _unit _envf
   _add_id() { [[ -n "${1:-}" ]] || return 0; case " $ids " in *" $1 "*) ;; *) ids="$ids $1";; esac; }
+  _add_tok_id() { [[ -n "${1:-}" ]] || return 0
+    _add_id "$(printf '%s' "$1" | base64 -d 2>/dev/null | grep -oiE "$uuid_re" | head -1 || true)"; }
   # 先看运行中 unit 实际引用的 EnvironmentFile/config，再看常规位置；
   # 多源 ID 不一致说明残留旧配置与实际运行 Tunnel 不同，拒绝自动复用。
   _unit="$(systemctl cat cloudflared 2>/dev/null || true)"
@@ -599,16 +523,10 @@ detect_existing_tunnel_id() {
     id="$(grep -oiE "tunnel[[:space:]]*[:=][[:space:]]*$uuid_re" "$f" 2>/dev/null | grep -oiE "$uuid_re" | head -1 || true)"
     _add_id "$id"
     tok="$(grep -hoE 'TUNNEL_TOKEN=[A-Za-z0-9+/=_-]+' "$f" 2>/dev/null | head -1 | cut -d= -f2- || true)"
-    if [[ -n "$tok" ]]; then
-      id="$(printf '%s' "$tok" | base64 -d 2>/dev/null | grep -oiE "$uuid_re" | head -1 || true)"
-      _add_id "$id"
-    fi
+    _add_tok_id "$tok"
   done
   tok="$(printf '%s\n' "$_unit" | grep -oE -- '--token[= ][A-Za-z0-9+/=_-]+' | head -1 | sed 's/^--token[= ]//' || true)"
-  if [[ -n "$tok" ]]; then
-    id="$(printf '%s' "$tok" | base64 -d 2>/dev/null | grep -oiE "$uuid_re" | head -1 || true)"
-    _add_id "$id"
-  fi
+  _add_tok_id "$tok"
   for f in /etc/cloudflared/*.json "$HOME"/.cloudflared/*.json; do
     [[ -r "$f" ]] || continue
     id="$(grep -oiE "\"TunnelID\"[[:space:]]*:[[:space:]]*\"$uuid_re\"" "$f" 2>/dev/null | grep -oiE "$uuid_re" | head -1 || true)"
@@ -773,14 +691,14 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 10  # socket 读取超时，慢连接不长期占名额
     def version_string(self):
         return "nginx"
+    def _empty(self, code):
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
     def _serve(self, head_only=False):
-        self._serve_inner(head_only)
-    def _serve_inner(self, head_only=False):
         route = ROUTES.get(self.path.split("?", 1)[0])
         if route is None:  # 404 不计入限流（扫描不挤占正常订阅额度）
-            self.send_response(404)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._empty(404)
             return
         # 经 Tunnel 时真实客户端 IP 在 CF-Connecting-IP（本服务只监听
         # 127.0.0.1，能直连者已在本机）；格式不合法回退连接地址
@@ -788,22 +706,16 @@ class Handler(BaseHTTPRequestHandler):
         if not ip or len(ip) > 45 or any(c not in "0123456789abcdefABCDEF:." for c in ip):
             ip = self.client_address[0]
         if not rate_ok(ip):
-            self.send_response(429)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._empty(429)
             return
         try:
             if os.path.getsize(route[0]) > MAX_BODY:
-                self.send_response(500)
-                self.send_header("Content-Length", "0")
-                self.end_headers()
+                self._empty(500)
                 return
             with open(route[0], "rb") as f:
                 body = f.read(MAX_BODY)
         except OSError:
-            self.send_response(500)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+            self._empty(500)
             return
         self.send_response(200)
         self.send_header("Content-Type", route[1])
@@ -850,7 +762,6 @@ class BoundedServer(ThreadingHTTPServer):
 BoundedServer(("127.0.0.1", PORT), Handler).serve_forever()
 PYEOF
 }
-
 
 # ---------- 路径分流代理（临时隧道用，内嵌 Python） ----------
 # quick tunnel 只能转发一个本地服务，分流代理按路径转发到 WS/XHTTP/订阅端口。
@@ -1245,7 +1156,7 @@ fi
 if [[ "$SELF_TEST_WARP" == 1 ]]; then
   command -v jq >/dev/null || die "--self-test-warp 需要 jq"
   TMPDIR_WORK="$(mktemp -d)"
-  trap 'rm -rf "$TMPDIR_WORK"' EXIT
+  trap '[[ "${TMPDIR_WORK:-}" == */tmp.* ]] && rm -rf "$TMPDIR_WORK"' EXIT
   if register_warp_masque; then
     build_warp_outbound "$TMPDIR_WORK/warp-reg.json" | jq -e '.tag == "warp-masque" and .settings.address' >/dev/null \
       || die "WARP 注册成功但出站生成失败"
@@ -1291,15 +1202,13 @@ if [[ "$SELF_TEST" == 1 ]]; then
   build_ws_link | grep 'type=ws&host=node.example.com&path=%2Fwstestpath%3Fed%3D2048' >/dev/null
   build_ws_link | grep 'alpn=http%2F1.1' >/dev/null
   build_xhttp_link | grep 'type=xhttp&host=node.example.com&path=%2Fxhttptestpath&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%7D' >/dev/null
-  build_clash_yaml | grep 'name: "argo-ws"' >/dev/null
-  build_clash_yaml | grep 'name: "argo-xhttp"' >/dev/null
-  build_clash_yaml | grep 'mode: packet-up' >/dev/null
-  build_clash_yaml | grep 'x-padding-bytes: "100-1000"' >/dev/null
-  build_clash_yaml | grep 'path: /wstestpath?ed=2048' >/dev/null
-  build_clash_yaml | grep 'max-early-data: 2048' >/dev/null
-  build_clash_yaml | grep 'argo-ws-优选2' >/dev/null
+  _clash_yaml="$(build_clash_yaml)"
+  for _p in 'name: "argo-ws"' 'name: "argo-xhttp"' 'mode: packet-up' \
+            'x-padding-bytes: "100-1000"' 'path: /wstestpath?ed=2048' \
+            'max-early-data: 2048' 'argo-ws-优选2' 'MATCH,🐟 漏网之鱼'; do
+    grep -qF "$_p" <<<"$_clash_yaml" || die "self-test 失败：Clash 配置缺 $_p"
+  done
   build_ws_link "$PREFERRED_HOST2" "-优选2" | grep 'www.shopify.com:443.*sni=node.example.com' >/dev/null
-  build_clash_yaml | grep 'MATCH,🐟 漏网之鱼' >/dev/null
   NEED_XHTTP=0
   build_xray_config "" | jq -e '(.inbounds | length) == 1
     and .inbounds[0].tag == "ws-in"' >/dev/null
@@ -1369,70 +1278,61 @@ if [[ "$SELF_TEST" == 1 ]]; then
   else
     warn "self-test 未找到 Xray 二进制，跳过内核校验（正式安装时会校验）"
   fi
-  # 静态断言防自匹配：排除自检断言行本身，只查业务代码
-  _grep_code() { ( set +o pipefail; grep -v 'self-test 失败' "$0" | grep -q -- "$@" ); }
-  _grep_code_e() { ( set +o pipefail; grep -v 'self-test 失败' "$0" | grep -qE -- "$1" ); }
-  if _grep_code "find /roo[t] /tmp"; then die "self-test 失败：cleanup 不应通配扫描删除"; fi
-  if _grep_code "backup-[*]"; then die "self-test 失败：不应删除 backup 通配目录"; fi
-  _grep_code '_expected.*==.*_actual' || die "self-test 失败：校验 die 路径缺失"
-  _grep_code "backup_bbr_prev" || die "self-test 失败：BBR 备份逻辑缺失"
-  _grep_code "bbr-prev.txt" || die "self-test 失败：BBR 记录文件缺失"
-  _grep_code "on_install_error" || die "self-test 失败：失败恢复逻辑缺失"
-  if _grep_code "ufw allo[w]"; then die "self-test 失败：Tunnel 模式不应放行防火墙"; fi
-  _grep_code 'BBR_MODE="${BBR_MODE:-on}"' || die "self-test 失败：BBR_MODE 应尊重用户 off"
-  _grep_code "old_own_ports" || die "self-test 失败：端口预检应排除旧安装端口"
-  _grep_code "BoundedSemaphore(32)" || die "self-test 失败：订阅并发限制缺失"
-  _grep_code "rate_ok" || die "self-test 失败：订阅限速缺失"
-  _grep_code "MAX_BODY = 5" || die "self-test 失败：订阅响应上限缺失"
-  _grep_code "ProtectSystem=strict" || die "self-test 失败：订阅 unit 沙箱缺失"
-  _grep_code "os-release" || die "self-test 失败：发行版检测缺失"
-  _grep_code '_sub_code.*== 200' || die "self-test 失败：装完订阅验证缺失"
-  _grep_code "backup_rollback" || die "self-test 失败：真回滚备份缺失"
-  _grep_code "restore_rollback" || die "self-test 失败：真回滚恢复缺失"
-  _grep_code "cloudflared.list.bak-argo" || die "self-test 失败：apt 源应备份不删除"
-  if _grep_code "rm -f /etc/apt/sources.list.d/cloudflare[d]"; then die "self-test 失败：不应直接删除 cloudflared 源"; fi
-  _grep_code "restore_bbr_prev" || die "self-test 失败：BBR 恢复逻辑缺失"
-  _grep_code 'A-Za-z0-9/_-' || die "self-test 失败：路径字符集校验缺失"
-  _grep_code "ensure_sub_user" || die "self-test 失败：订阅低权限用户缺失"
-  _grep_code "User=[a]rgo-sub" || die "self-test 失败：订阅 unit 应降权运行"
-  _grep_code "Group=[a]rgo-sub" || die "self-test 失败：订阅 unit 组缺失"
-  _grep_code "chmod 640" || die "self-test 失败：订阅文件组读权限缺失"
-  _grep_code "SELF_TEST_SCENARIOS" || die "self-test 失败：场景测试缺失"
-  _grep_code "# ArgoX-nd manage[d]" || die "self-test 失败：BBR 所有权标记缺失"
-  _grep_code "bbr_conf_is_ours" || die "self-test 失败：BBR 应只认标记"
-  _grep_code "bbr-conf-orig.txt" || die "self-test 失败：用户 BBR 原文件备份缺失"
-  _grep_code "ROLLBACK_SERVICES" || die "self-test 失败：回滚应记录服务启用状态"
-  _grep_code "sub-server.py" || die "self-test 失败：回滚应含订阅脚本"
-  _grep_code "dispatch.py" || die "self-test 失败：回滚应含分流脚本"
-  grep -v 'self-test 失败' "$0" | grep -c "cloudflared.list.bak-argo" | grep -qv "^[0-2]$" || die "self-test 失败：apt 源应尝试恢复验证"
-  _grep_code "sysctl-runtime" || die "self-test 失败：回滚应恢复 BBR 运行参数"
-  _grep_code "is-active" || die "self-test 失败：回滚应记录服务 active 状态"
-  _grep_code "geoip.dat" || die "self-test 失败：回滚应含 geoip"
-  _grep_code "timeout = 10" || die "self-test 失败：订阅 socket 超时缺失"
-  _grep_code "BoundedServer" || die "self-test 失败：订阅线程应受信号量约束"
-  _grep_code "MAX_RATE_IPS = 4096" || die "self-test 失败：订阅限流应有 IP 上限"
-  _grep_code "len(RATE) <= 1024" || die "self-test 失败：订阅限速记录应清理"
-  _grep_code "--connect-timeout" || die "self-test 失败：下载连接超时缺失"
-  _grep_code "--retry-max-time" || die "self-test 失败：下载重试总超时缺失"
-  _grep_code "SELF_TEST_LIFECYCLE" || die "self-test 失败：生命周期测试缺失"
-  if _grep_code "acme[.]sh"; then die "self-test 失败：本项目不应装 acme"; fi
+  # 静态断言：查业务代码，排除本段自身（SELFTEST-STATIC 标记间）防自匹配。
+  # 只留查具体内容的断言；函数名类 grep 只会匹配定义本身，已删（行为由
+  # 下方回滚行为测试与 --self-test-scenarios 覆盖）。
+  # SELFTEST-STATIC-BEGIN
+  _code() { sed '/# SELFTEST-STATIC-BEGIN/,/# SELFTEST-STATIC-END/d' "$0" | grep -v 'self-test 失败'; }
+  _must() { ( set +o pipefail; _code | grep -q -- "$1" ) || die "self-test 失败：$2"; }
+  _mustnot() { if ( set +o pipefail; _code | grep -q -- "$1" ); then die "self-test 失败：$2"; fi; }
+  while IFS='|' read -r _pat _msg; do _must "$_pat" "$_msg"; done <<'STATIC_EOF'
+_expected.*==.*_actual|校验 die 路径缺失
+BBR_MODE="${BBR_MODE:-on}"|BBR_MODE 应尊重用户 off
+BoundedSemaphore(32)|订阅并发限制缺失
+MAX_BODY = 5|订阅响应上限缺失
+ProtectSystem=strict|订阅 unit 沙箱缺失
+os-release|发行版检测缺失
+_sub_code.*== 200|装完订阅验证缺失
+cloudflared.list.bak-argo|apt 源应备份不删除
+A-Za-z0-9/_-|路径字符集校验缺失
+User=[a]rgo-sub|订阅 unit 应降权运行
+Group=[a]rgo-sub|订阅 unit 组缺失
+chmod 640|订阅文件组读权限缺失
+# ArgoX-nd manage[d]|BBR 所有权标记缺失
+bbr-prev.txt|BBR 记录文件缺失
+bbr-conf-orig.txt|用户 BBR 原文件备份缺失
+sysctl-runtime|回滚应恢复 BBR 运行参数
+timeout = 10|订阅 socket 超时缺失
+MAX_RATE_IPS = 4096|订阅限流应有 IP 上限
+len(RATE) <= 1024|订阅限速记录应清理
+--connect-timeout|下载连接超时缺失
+--retry-max-time|下载重试总超时缺失
+BoundedServer(("127.0.0.1"|订阅应只监听回环
+CLIENT_UUID.*=~|UUID 格式校验缺失
+external-cf-state|CF 外部修改记录缺失
+external-dns-original|DNS 原记录备份缺失
+argo_sub_policy=retain-if-created|argo-sub 保留策略未记录
+mv -fT|atomic_cat 应 mv -T
+CF-Connecting-IP|订阅限流真实 IP 缺失
+参数互斥|参数互斥缺失
+b < 248|rand 拒绝采样缺失
+STATIC_EOF
+  while IFS='|' read -r _pat _msg; do _mustnot "$_pat" "$_msg"; done <<'STATIC_EOF'
+find /roo[t] /tmp|cleanup 不应通配扫描删除
+backup-[*]|不应删除 backup 通配目录
+ufw allo[w]|Tunnel 模式不应放行防火墙
+rm -f /etc/apt/sources.list.d/cloudflare[d]|不应直接删除 cloudflared 源
+acme[.]sh|本项目不应装 acme
+ssl[.]wrap_socket|订阅不应本地 TLS 包装
+echo cub[i]c|BBR 读取失败不应猜值
+install-argo-node.sh.\[0-9\]|清理不应通配删临时文件
+STATIC_EOF
+  _code | grep -c "cloudflared.list.bak-argo" | grep -qv "^[0-2]$" || die "self-test 失败：apt 源应尝试恢复验证"
   [[ "$(head -1 "$0")" == '#!/usr/bin/env bash' ]] || die "self-test 失败：shebang 应为第一行"
   [[ "$(grep -c '^on_install_error()' "$0")" == 1 ]] || die "self-test 失败：on_install_error 应只定义一次"
-  _grep_code "rollback_path_ok" || die "self-test 失败：回滚白名单缺失"
-  if _grep_code "ssl[.]wrap_socket"; then die "self-test 失败：订阅不应本地 TLS 包装"; fi
-  _grep_code 'BoundedServer(("127.0.0.1"' || die "self-test 失败：订阅应只监听回环"
-  _grep_code "CLIENT_UUID.*=~" || die "self-test 失败：UUID 格式校验缺失"
-  if ( set +o pipefail; grep -v 'self-test 失败' "$0" | grep -E 'curl.*-X (POST|PATCH)' | grep -q -- '--retr[y]' ); then die "self-test 失败：WARP 注册不应自动重试"; fi
-  _grep_code "_scen_cleanup" || die "self-test 失败：场景测试应有 trap 清理"
-  if _grep_code 'echo cub[i]c'; then die "self-test 失败：BBR 读取失败不应猜值"; fi
-  _grep_code "on_install_exit" || die "self-test 失败：EXIT 统一回滚入口缺失"
-  _grep_code "INSTALL_ROLLBACK_DONE" || die "self-test 失败：回滚防重复缺失"
-  _grep_code "RB_FAILURES" || die "self-test 失败：回滚失败清单缺失"
-  _grep_code "external-cf-state" || die "self-test 失败：CF 外部修改记录缺失"
-  _grep_code "external-dns-original" || die "self-test 失败：DNS 原记录备份缺失"
-  _grep_code "argo_sub_policy=retain-if-created" || die "self-test 失败：argo-sub 保留策略未记录"
-  if _grep_code 'install-argo-node.sh.\[0-9\]'; then die "self-test 失败：清理不应通配删临时文件"; fi
-  if _grep_code_e 'curl.*Authorization: Bearer \$'; then die "self-test 失败：token 不应进 curl 命令行"; fi
+  if ( set +o pipefail; _code | grep -E 'curl.*-X (POST|PATCH)' | grep -q -- '--retr[y]' ); then die "self-test 失败：WARP 注册不应自动重试"; fi
+  if ( set +o pipefail; _code | grep -qE 'curl.*Authorization: Bearer \$' ); then die "self-test 失败：token 不应进 curl 命令行"; fi
+  # SELFTEST-STATIC-END
   # 行为测试：回滚函数不在 SELF_TEST_WARP 分支内，普通模式可达；模拟 die 经 EXIT 调回滚
   _warp_if="$(grep -n '^if \[\[ "$SELF_TEST_WARP" == 1 \]\]; then' "$0" | cut -d: -f1)"
   _warp_fi="$(awk -v s="$_warp_if" 'NR>s && /^fi$/{print NR; exit}' "$0")"
@@ -1465,7 +1365,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   # 且绝不 chmod 链接目标；manifest 类型须为 l，即使 mode 被篡改为 777 也不执行。
   _masked_dir="$(mktemp -d)"
   sed -n '/^backup_rollback()/,/^check_install_dirs_not_symlink/p' "$0" | sed '$d' >"$_masked_dir/fns.sh"
-  if ! MASKED_DIR="$_masked_dir" bash -c '
+  if MASKED_DIR="$_masked_dir" bash -c '
     set -u
     log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
     die() { printf "[x] %s\n" "$*" >&2; exit 1; }
@@ -1490,7 +1390,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
     backup_rollback
     # services 状态文件须单行一条（masked/inactive 非零退出不拼第二行）
     [[ "$(wc -l <"$TMPDIR_WORK/rollback/services")" == 1 ]] || exit 11
-    grep -qP '^argo-node\tmasked\tinactive\t' "$TMPDIR_WORK/rollback/services" || exit 12
+    grep -qP "^argo-node\tmasked\tinactive\t" "$TMPDIR_WORK/rollback/services" || exit 12
     # 篡改 manifest 中链接 mode 为 777，恢复仍须跳过 chmod
     sed -i 's/\tl\t-\t/\tl\t777\t/' "$TMPDIR_WORK/rollback/manifest"
     rm -f "$CONFIG_DIR/unit-link"; echo overwritten >"$CONFIG_DIR/unit-link"
@@ -1501,6 +1401,11 @@ if [[ "$SELF_TEST" == 1 ]]; then
     [[ "$(stat -c %a "$MASKED_DIR/sentinel")" == 600 ]] || exit 16
     [[ "$(cat "$CONFIG_DIR/plain")" == orig ]] || exit 17
     [[ "$(stat -c %a "$CONFIG_DIR/plain")" == 640 ]] || exit 18
+    rollback_path_ok /etc/systemd/system/cloudflared.service || exit 19
+    rollback_path_ok /run/systemd/system/multi-user.target.wants/argo-node.service || exit 20
+    rollback_path_ok /etc/passwd && exit 21
+    rollback_path_ok "$CONFIG_DIR/../passwd" && exit 22
+    true
   ' 2>"$_masked_dir/err.log"; then
     :
   else
@@ -1509,14 +1414,6 @@ if [[ "$SELF_TEST" == 1 ]]; then
   fi
   rm -rf "$_masked_dir"
   log "self-test masked 回滚行为测试通过（链接恢复、不 chmod 目标、状态单行）"
-  # 本轮逐行审查修复的防回归断言
-  _grep_code "svc_state" || die "self-test 失败：systemctl 状态捕获应单行"
-  _grep_code "mv -fT" || die "self-test 失败：atomic_cat 应 mv -T"
-  _grep_code "CF-Connecting-IP" || die "self-test 失败：订阅限流真实 IP 缺失"
-  _grep_code "warp-reg.json" || die "self-test 失败：warp-reg 应入回滚"
-  _grep_code "normalize_port" || die "self-test 失败：端口前导零规范化缺失"
-  _grep_code "参数互斥" || die "self-test 失败：参数互斥缺失"
-  _grep_code "b < 248" || die "self-test 失败：rand 拒绝采样缺失"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1551,15 +1448,10 @@ prompt_yn() { # $1=变量名 $2=标题 $3=y说明 $4=n说明 $5=y时值 $6=n时�
   if [[ -t 0 ]]; then
     while true; do
       ui_ask "$text"
-      if [[ "$def" == y ]]; then
-        printf '  %s[y]%s %s %s（默认）%s  %s[n]%s %s: ' \
-          "$C_GREEN" "$C_RESET" "$ytext" "$C_GREEN" "$C_RESET" \
-          "$C_YELLOW" "$C_RESET" "$ntext"
-      else
-        printf '  %s[y]%s %s  %s[n]%s %s %s（默认）%s: ' \
-          "$C_GREEN" "$C_RESET" "$ytext" \
-          "$C_YELLOW" "$C_RESET" "$ntext" "$C_GREEN" "$C_RESET"
-      fi
+      local _yd="" _nd=""
+      [[ "$def" == y ]] && _yd=" ${C_GREEN}（默认）${C_RESET}" || _nd=" ${C_GREEN}（默认）${C_RESET}"
+      printf '  %s[y]%s %s%s  %s[n]%s %s%s: ' \
+        "$C_GREEN" "$C_RESET" "$ytext" "$_yd" "$C_YELLOW" "$C_RESET" "$ntext" "$_nd"
       if ! read -r val; then val="$def"; fi
       case "${val:-$def}" in
         y|Y) printf -v "$var" '%s' "$yval"; return ;;
@@ -1570,7 +1462,6 @@ prompt_yn() { # $1=变量名 $2=标题 $3=y说明 $4=n说明 $5=y时值 $6=n时�
   fi
   if [[ "$def" == y ]]; then printf -v "$var" '%s' "$yval"; else printf -v "$var" '%s' "$nval"; fi
 }
-
 
 # ---------- 首菜单 ----------
 do_system_update() {
@@ -1635,14 +1526,14 @@ do_bbr() {
   fi
 }
 restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文件并返回非零，不谎报成功
-  local _did=0 _restored_orig=0 _fails=()
+  local _restored_orig=0 _fails=()
   if [[ -f "$CONFIG_DIR/bbr-conf-orig.txt" ]]; then
     # 原子恢复：先复制到同目录临时文件并校验，再 mv 替换；失败保留原备份与现文件
     local _bbr_tmp="$BBR_CONF.tmp.$$"
-    if cp -a "$CONFIG_DIR/bbr-conf-orig.txt" "$_bbr_tmp" && cmp -s "$CONFIG_DIR/bbr-conf-orig.txt" "$_bbr_tmp" && mv -f "$_bbr_tmp" "$BBR_CONF"; then _did=1; _restored_orig=1
+    if cp -a "$CONFIG_DIR/bbr-conf-orig.txt" "$_bbr_tmp" && cmp -s "$CONFIG_DIR/bbr-conf-orig.txt" "$_bbr_tmp" && mv -f "$_bbr_tmp" "$BBR_CONF"; then _restored_orig=1
     else rm -f "$_bbr_tmp"; _fails+=("还原用户 BBR 原文件失败: $BBR_CONF"); fi
   elif bbr_conf_is_ours; then
-    rm -f "$BBR_CONF" && _did=1 || _fails+=("删脚本 BBR conf 失败: $BBR_CONF")
+    rm -f "$BBR_CONF" || _fails+=("删脚本 BBR conf 失败: $BBR_CONF")
   fi
   if [[ -f "$CONFIG_DIR/bbr-prev.txt" ]]; then
     local _cc _qd
@@ -1660,7 +1551,6 @@ restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文
       sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 \
         || _fails+=("恢复 qdisc=$_qd 失败")
     fi
-    _did=1
   fi
   # 仅本次确实还原了用户 orig conf 时才按其内容生效；用户自有文件未动时不 sysctl -p 覆盖手动参数
   if [[ "$_restored_orig" == 1 && -f "$BBR_CONF" ]] && ! bbr_conf_is_ours; then
@@ -1681,11 +1571,12 @@ do_uninstall() {
   local reused=0 _cf_owned=0
   [[ -f /etc/argo-node/reused-tunnel ]] && reused=1
   [[ -f /etc/argo-node/cloudflared-owned ]] && grep -q '^owned=1$' /etc/argo-node/cloudflared-owned && _cf_owned=1
+  local _del="服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
   if [[ "$reused" == 1 ]]; then
-    echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
+    echo "将删除：$_del"
     echo "检测到复用已有 Tunnel：保留 cloudflared 服务与 /etc/cloudflared 不动"
   else
-    echo "将删除：服务 argo-node / argo-node-sub / argo-dispatch / argo-quick-tunnel、cloudflared 服务及 /etc/cloudflared（含 token 配置）、/usr/local/argo-node、/etc/argo-node、汇总与 Clash 配置、BBR 配置"
+    echo "将删除：$_del、cloudflared 服务及 /etc/cloudflared（含 token 配置）"
   fi
   echo "Cloudflare 面板里的 Tunnel 与路由要自己删"
   local ans=""
@@ -2003,13 +1894,11 @@ prompt_port() { # $1=变量名 $2=提示 $3=默认值；预设值也校验占用
 [[ "$NEED_XHTTP" == 1 ]] && prompt_port XHTTP_PORT "XHTTP 本地端口（只监听 127.0.0.1）" 10002
 WS_PORT="${WS_PORT:-10001}"
 XHTTP_PORT="${XHTTP_PORT:-10002}"
-if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PORT" == "$XHTTP_PORT" ]]; then
-  die "WS 与 XHTTP 本地端口不能相同（都是 TCP $WS_PORT）"
-fi
+valid_path() { [[ "$1" =~ ^[A-Za-z0-9/_-]+$ && "$1" != *".."* && "$1" != *"//"* ]]; }
 WS_PATH="${WS_PATH:-$(rand_alnum 16)}"; WS_PATH="${WS_PATH#/}"; WS_PATH="${WS_PATH%/}"
 XHTTP_PATH="${XHTTP_PATH:-$(rand_alnum 16)}"; XHTTP_PATH="${XHTTP_PATH#/}"; XHTTP_PATH="${XHTTP_PATH%/}"
-[[ "$WS_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$WS_PATH" != /* && "$WS_PATH" != *".."* && "$WS_PATH" != *"//"* ]] || die "WS 路径只能是字母、数字、/、-、_，且不能含 .."
-[[ "$XHTTP_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$XHTTP_PATH" != /* && "$XHTTP_PATH" != *".."* && "$XHTTP_PATH" != *"//"* ]] || die "XHTTP 路径只能是字母、数字、/、-、_，且不能含 .."
+valid_path "$WS_PATH" || die "WS 路径只能是字母、数字、/、-、_，且不能含 .."
+valid_path "$XHTTP_PATH" || die "XHTTP 路径只能是字母、数字、/、-、_，且不能含 .."
 if [[ "$NEED_WS" == 1 && "$NEED_XHTTP" == 1 && "$WS_PATH" == "$XHTTP_PATH" ]]; then
   die "WS 与 XHTTP 路径不能相同（Tunnel 靠路径分流）"
 fi
@@ -2038,11 +1927,6 @@ if [[ "$SUB_MODE" == on ]]; then
 fi
 if [[ "$TUNNEL_MODE" == quick ]]; then
   prompt_port DISPATCH_PORT "分流本地端口（只监听 127.0.0.1，quick tunnel 转发到这里）" 10000
-  if [[ "$NEED_WS" == 1 && "$DISPATCH_PORT" == "$WS_PORT" ]] \
-     || [[ "$NEED_XHTTP" == 1 && "$DISPATCH_PORT" == "$XHTTP_PORT" ]] \
-     || [[ "$SUB_MODE" == on && "$DISPATCH_PORT" == "$SUB_PORT" ]]; then
-    die "分流端口不能和节点/订阅本地端口相同"
-  fi
 fi
 XRAY_VERSION="${XRAY_VERSION:-latest}"
 for _pv in WS_PORT XHTTP_PORT SUB_PORT DISPATCH_PORT; do
@@ -2055,8 +1939,8 @@ done
 case "$ROUTING_MODE" in full|none) ;; *) die "ROUTING_MODE 只能是 full/none" ;; esac
 case "$SUB_MODE" in on|off) ;; *) die "SUB_MODE 只能是 on/off" ;; esac
 if [[ "$SUB_MODE" == on ]]; then
-  [[ "$SUB_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$SUB_PATH" != /* && "$SUB_PATH" != *".."* && "$SUB_PATH" != *"//"* ]] || die "短链路径只能是字母、数字、/、-、_，且不能含 .."
-  [[ "$CLASH_SUB_PATH" =~ ^[A-Za-z0-9/_-]+$ && "$CLASH_SUB_PATH" != /* && "$CLASH_SUB_PATH" != *".."* && "$CLASH_SUB_PATH" != *"//"* ]] || die "Clash 短链路径只能是字母、数字、/、-、_，且不能含 .."
+  valid_path "$SUB_PATH" || die "短链路径只能是字母、数字、/、-、_，且不能含 .."
+  valid_path "$CLASH_SUB_PATH" || die "Clash 短链路径只能是字母、数字、/、-、_，且不能含 .."
   [[ "$SUB_PATH" != "$CLASH_SUB_PATH" ]] || die "两条短链路径不能相同"
   for _p in "$WS_PATH" "$XHTTP_PATH"; do
     [[ "$SUB_PATH" != "$_p" && "$CLASH_SUB_PATH" != "$_p" ]] \
@@ -2067,10 +1951,6 @@ if [[ "$SUB_MODE" == on ]]; then
         || die "短链路径不能在 XHTTP 路径前缀下（会被 XHTTP 子路径路由遮蔽）"
     fi
   done
-  if [[ "$NEED_WS" == 1 && "$SUB_PORT" == "$WS_PORT" ]] \
-     || [[ "$NEED_XHTTP" == 1 && "$SUB_PORT" == "$XHTTP_PORT" ]]; then
-    die "订阅本地端口不能和节点本地端口相同"
-  fi
 fi
 [[ "$XRAY_VERSION" == latest || "$XRAY_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
   || die "XRAY_VERSION 格式应为 latest 或 vX.Y.Z"
@@ -2120,15 +2000,12 @@ case "$(uname -m)" in
   *) die "不支持的架构: $(uname -m)" ;;
 esac
 
-EXISTING=0
-[[ -x "$INSTALL_DIR/xray" ]] && EXISTING=1
-if [[ "$EXISTING" == 1 ]]; then
-  log "检测到已有 argo-node 安装：默认全新重装（直接覆盖，全部凭据重新生成）"
-fi
+[[ -x "$INSTALL_DIR/xray" ]] && log "检测到已有 argo-node 安装：默认全新重装（直接覆盖，全部凭据重新生成）"
 
 TMPDIR_WORK="$(mktemp -d)"
 chmod 700 "$TMPDIR_WORK"
-trap 'rm -rf "$TMPDIR_WORK"' EXIT
+trap '[[ "${TMPDIR_WORK:-}" == */tmp.* ]] && rm -rf "$TMPDIR_WORK"' EXIT
+ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
 ROLLBACK_FILES=(
   "$CONFIG_DIR/config.json" "$INSTALL_DIR/xray"
   "$INSTALL_DIR/geoip.dat" "$INSTALL_DIR/geosite.dat"
@@ -2137,31 +2014,19 @@ ROLLBACK_FILES=(
   "$CONFIG_DIR/dispatch.env" "$CONFIG_DIR/cloudflared.env" "$CONFIG_DIR/warp-reg.json"
   "$CONFIG_DIR/reused-tunnel" "$CONFIG_DIR/cloudflared-owned"
   "$SUMMARY" "$CLASH_FILE"
-  /etc/systemd/system/argo-node.service /etc/systemd/system/argo-node-sub.service
-  /etc/systemd/system/argo-dispatch.service /etc/systemd/system/argo-quick-tunnel.service
-  /etc/systemd/system/cloudflared.service /etc/cloudflared/config.yml
-  /etc/sysctl.d/99-argo-node-bbr.conf
+)
+for _svc in "${ROLLBACK_SERVICES[@]}"; do ROLLBACK_FILES+=(/etc/systemd/system/"$_svc".service); done
+ROLLBACK_FILES+=(
+  /etc/cloudflared/config.yml /etc/sysctl.d/99-argo-node-bbr.conf
   "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt"
   /etc/apt/sources.list.d/cloudflared.list
   /etc/apt/sources.list.d/cloudflared.list.bak-argo
-  /run/systemd/system/argo-node.service /run/systemd/system/argo-node-sub.service
-  /run/systemd/system/argo-dispatch.service /run/systemd/system/argo-quick-tunnel.service
-  /run/systemd/system/cloudflared.service
-  /etc/systemd/system/multi-user.target.wants/argo-node.service
-  /etc/systemd/system/multi-user.target.wants/argo-node-sub.service
-  /etc/systemd/system/multi-user.target.wants/argo-dispatch.service
-  /etc/systemd/system/multi-user.target.wants/argo-quick-tunnel.service
-  /etc/systemd/system/multi-user.target.wants/cloudflared.service
-  /run/systemd/system/multi-user.target.wants/argo-node.service
-  /run/systemd/system/multi-user.target.wants/argo-node-sub.service
-  /run/systemd/system/multi-user.target.wants/argo-dispatch.service
-  /run/systemd/system/multi-user.target.wants/argo-quick-tunnel.service
-  /run/systemd/system/multi-user.target.wants/cloudflared.service
-  # 目录本身也入 manifest（排最后：文件先恢复/删除，目录属主/属组/权限最后
-  # 恢复；订阅权限会改 CONFIG_DIR 组与 750，回滚须能还原安装前状态）
-  "$CONFIG_DIR" "$INSTALL_DIR"
 )
-ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
+for _svc in "${ROLLBACK_SERVICES[@]}"; do ROLLBACK_FILES+=(/run/systemd/system/"$_svc".service); done
+for _svc in "${ROLLBACK_SERVICES[@]}"; do ROLLBACK_FILES+=(/etc/systemd/system/multi-user.target.wants/"$_svc".service); done
+for _svc in "${ROLLBACK_SERVICES[@]}"; do ROLLBACK_FILES+=(/run/systemd/system/multi-user.target.wants/"$_svc".service); done
+# 目录本身排最后：文件先恢复/删除，目录属主/权限最后恢复
+ROLLBACK_FILES+=("$CONFIG_DIR" "$INSTALL_DIR")
 unit_is_ours() { # $1=unit 路径：只认脚本标记，Description 宽泛匹配会误认用户 unit
   [[ -f "$1" ]] && grep -q '^# ArgoX-nd managed$' "$1"
 }
@@ -2265,26 +2130,20 @@ backup_rollback() {
   log "完整状态快照已备份到临时目录（失败自动回滚含删新文件/还原权限与服务启用状态，成功自动清理）"
 }
 rollback_path_ok() { # 回滚删除/覆盖白名单：manifest 路径被污染时拒绝，避免误删
-  local f="$1"
+  local f="$1" svc
   [[ -n "$f" && "$f" != *".."* ]] || return 1
   case "$f" in
     "$CONFIG_DIR"|"$INSTALL_DIR"|"$CONFIG_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
-    /etc/systemd/system/argo-node.service|/etc/systemd/system/argo-node-sub.service) return 0 ;;
-    /etc/systemd/system/argo-dispatch.service|/etc/systemd/system/argo-quick-tunnel.service) return 0 ;;
-    /etc/systemd/system/cloudflared.service|/etc/cloudflared/config.yml) return 0 ;;
-    /etc/sysctl.d/99-argo-node-bbr.conf|"$SUMMARY"|"$CLASH_FILE") return 0 ;;
+    /etc/cloudflared/config.yml|/etc/sysctl.d/99-argo-node-bbr.conf|"$SUMMARY"|"$CLASH_FILE") return 0 ;;
     /etc/apt/sources.list.d/cloudflared.list|/etc/apt/sources.list.d/cloudflared.list.bak-argo) return 0 ;;
-    /run/systemd/system/argo-node.service|/run/systemd/system/argo-node-sub.service) return 0 ;;
-    /run/systemd/system/argo-dispatch.service|/run/systemd/system/argo-quick-tunnel.service) return 0 ;;
-    /run/systemd/system/cloudflared.service) return 0 ;;
-    /etc/systemd/system/multi-user.target.wants/argo-node.service|/etc/systemd/system/multi-user.target.wants/argo-node-sub.service) return 0 ;;
-    /etc/systemd/system/multi-user.target.wants/argo-dispatch.service|/etc/systemd/system/multi-user.target.wants/argo-quick-tunnel.service) return 0 ;;
-    /etc/systemd/system/multi-user.target.wants/cloudflared.service) return 0 ;;
-    /run/systemd/system/multi-user.target.wants/argo-node.service|/run/systemd/system/multi-user.target.wants/argo-node-sub.service) return 0 ;;
-    /run/systemd/system/multi-user.target.wants/argo-dispatch.service|/run/systemd/system/multi-user.target.wants/argo-quick-tunnel.service) return 0 ;;
-    /run/systemd/system/multi-user.target.wants/cloudflared.service) return 0 ;;
-    *) return 1 ;;
   esac
+  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared; do
+    case "$f" in
+      /etc/systemd/system/$svc.service|/run/systemd/system/$svc.service) return 0 ;;
+      /etc/systemd/system/multi-user.target.wants/$svc.service|/run/systemd/system/multi-user.target.wants/$svc.service) return 0 ;;
+    esac
+  done
+  return 1
 }
 restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配置 stdin
   local _dir="$TMPDIR_WORK/rollback"
@@ -2297,17 +2156,11 @@ restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配
   _tid="$(sed -n 's/^tunnel_id=//p' "$_dir/external-cf-state" | head -1)"
   _created="$(sed -n 's/^tunnel_created=//p' "$_dir/external-cf-state" | head -1)"
   _eid="$(sed -n 's/^dns_record_id=//p' "$_dir/external-cf-state" | head -1)"
-  _cf_rb() {
-    local _m="$1" _path="$2" _data="${3:-}"
-    if [[ -n "$_data" ]]; then
-      printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CF_API_TOKEN" \
-        | curl -fsS --connect-timeout 10 --max-time 30 -K - -X "$_m" --data @"$_data" \
-            "https://api.cloudflare.com/client/v4$_path" >/dev/null 2>&1
-    else
-      printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CF_API_TOKEN" \
-        | curl -fsS --connect-timeout 10 --max-time 30 -K - -X "$_m" \
-            "https://api.cloudflare.com/client/v4$_path" >/dev/null 2>&1
-    fi
+  _cf_rb() { # $1=方法 $2=路径 $3=JSON 文件（可空）
+    local args=(-fsS --connect-timeout 10 --max-time 30 -K - -X "$1")
+    [[ -n "${3:-}" ]] && args+=(--data @"$3")
+    printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CF_API_TOKEN" \
+      | curl "${args[@]}" "https://api.cloudflare.com/client/v4$2" >/dev/null 2>&1
   }
   _cf_rb_get() { # $1=path 输出响应
     printf 'header = "Authorization: Bearer %s"\n' "$CF_API_TOKEN" \
@@ -2593,7 +2446,7 @@ on_install_exit() {
     fi
   fi
   CF_API_TOKEN=""; TUNNEL_TOKEN=""
-  if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "${TMPDIR_WORK:-}" ]]; then rm -rf "$TMPDIR_WORK"; fi
+  if [[ "${TMPDIR_WORK:-}" == */tmp.* && -d "${TMPDIR_WORK:-}" ]]; then rm -rf "$TMPDIR_WORK"; fi
   exit "$_rc"
 }
 check_install_dirs_not_symlink || die "配置/安装目录是符号链接，已拒绝安装（人工换回真实目录后重跑）"
@@ -2798,6 +2651,14 @@ log "Xray 配置校验通过"
 unlink_if_symlink "$CONFIG_DIR/config.json"
 install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
 
+start_unit() { # $1=svc $2=启动后等待秒 $3=失败提示
+  systemctl daemon-reload
+  systemctl enable "$1" >/dev/null
+  systemctl restart "$1"
+  sleep "$2"
+  systemctl is-active --quiet "$1" \
+    || { journalctl -u "$1" -n 30 --no-pager >&2 || true; die "$3"; }
+}
 atomic_cat /etc/systemd/system/argo-node.service 644 <<EOF
 [Unit]
 Description=Argo Node (VLESS+WS / VLESS+XHTTP via Cloudflare Tunnel)
@@ -2816,14 +2677,7 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload
-systemctl enable argo-node >/dev/null
-systemctl restart argo-node
-sleep 2
-if ! systemctl is-active --quiet argo-node; then
-  journalctl -u argo-node -n 30 --no-pager >&2 || true
-  die "argo-node 启动失败，查上方日志"
-fi
+start_unit argo-node 2 "argo-node 启动失败，查上方日志"
 log "argo-node 已启动（$NODE_DESC）"
 
 # ---------- cloudflared（Argo 隧道连接器） ----------
@@ -2856,17 +2710,11 @@ install_cloudflared() {
 # 任一步失败只警告并回退手动清单，不中断安装；token 用完即清。
 if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
   cf_api() { # $1=方法 $2=路径 $3=JSON 文件（可空）
-    local method="$1" path="$2" data="${3:-}"
-    local cfg="$TMPDIR_WORK/cf-curl.cfg"
+    local cfg="$TMPDIR_WORK/cf-curl.cfg" args=(-fsS --max-time 30 -K "$cfg" -X "$1")
     printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' \
       "$CF_API_TOKEN" >"$cfg"; chmod 600 "$cfg"
-    if [[ -n "$data" ]]; then
-      curl -fsS --max-time 30 -K "$cfg" -X "$method" --data @"$data" \
-        "https://api.cloudflare.com/client/v4$path"
-    else
-      curl -fsS --max-time 30 -K "$cfg" -X "$method" \
-        "https://api.cloudflare.com/client/v4$path"
-    fi
+    [[ -n "${3:-}" ]] && args+=(--data @"$3")
+    curl "${args[@]}" "https://api.cloudflare.com/client/v4$2"
   }
   TUNNEL_ID=""; _tunnel_ok=0; _tunnel_created=0; _tunnel_existed=0
   # CF 状态意图先写：任何远端修改（建 Tunnel/ingress/DNS）之前先落盘意图，
@@ -3088,12 +2936,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 DISPATCH_SVC_EOF
-  systemctl daemon-reload
-  systemctl enable argo-dispatch >/dev/null
-  systemctl restart argo-dispatch
-  sleep 1
-  systemctl is-active --quiet argo-dispatch \
-    || { journalctl -u argo-dispatch -n 20 --no-pager >&2 || true; die "分流代理启动失败"; }
+  start_unit argo-dispatch 1 "分流代理启动失败"
   log "路径分流代理已启动（127.0.0.1:$DISPATCH_PORT）"
   install_cloudflared
   atomic_cat /etc/systemd/system/argo-quick-tunnel.service 644 <<QUICK_SVC_EOF
@@ -3272,14 +3115,7 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable argo-node-sub >/dev/null
-  systemctl restart argo-node-sub
-  sleep 1
-  if ! systemctl is-active --quiet argo-node-sub; then
-    journalctl -u argo-node-sub -n 30 --no-pager >&2 || true
-    die "订阅短链服务启动失败，查上方日志"
-  fi
+  start_unit argo-node-sub 1 "订阅短链服务启动失败，查上方日志"
   curl -fsS --max-time 5 "http://127.0.0.1:$SUB_PORT/$SUB_PATH" >/dev/null \
     || die "订阅短链本机自测失败（v2rayN 路径）"
   curl -fsS --max-time 5 "http://127.0.0.1:$SUB_PORT/$CLASH_SUB_PATH" >/dev/null \
@@ -3363,7 +3199,6 @@ fi)
 v2rayN 订阅:
 $LINKS_BLOCK
 EOF
-chmod 600 "$SUMMARY"
 
 if [[ "$TUNNEL_MODE" == quick ]]; then
   ui_title "完成：临时隧道已通（重启域名会变）"
@@ -3402,4 +3237,5 @@ ui_line
 warn "节点本地端口不用放行安全组；域名不要加 Access（客户端过不了登录），靠随机路径 + UUID 保护"
 
 INSTALL_SUCCEEDED=1
-cleanup_residuals
+if [[ "${TMPDIR_WORK:-}" == */tmp.* && -d "$TMPDIR_WORK" ]]; then rm -rf "$TMPDIR_WORK"; fi
+log "已清理残余临时文件"

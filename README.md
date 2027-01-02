@@ -2,7 +2,7 @@
 
 纯 Xray 内核、无面板的 Argo（Cloudflare Tunnel）节点一键脚本。
 
-- WS 早期数据 `ed=2048`（maxEarlyData 2048）；XHTTP `packet-up` 模式（经 Tunnel/CDN 最兼容，`auto` 的 stream-up 流式 POST 会被 Cloudflare 缓冲）+ padding `xPaddingBytes: 100-1000` + `noSSEHeader`，BBR 固定开启，cloudflared 协议可选 http2（默认，稳定）/ quic
+- WS 早期数据 `ed=2048`（maxEarlyData 2048）；XHTTP `packet-up` 模式（经 Tunnel/CDN 最兼容，`auto` 的 stream-up 流式 POST 会被 Cloudflare 缓冲）+ padding `xPaddingBytes: 100-1000` + `noSSEHeader`，BBR 默认开启（BBR_MODE=off 可关），cloudflared 协议可选 http2（默认，稳定）/ quic
 - 优选地址：server 默认 cloudflare.182682.xyz:443（可改），备用 www.shopify.com:443 生成第二组节点（-优选2），SNI/Host 仍为隧道域名
 - 节点：VLESS+WebSocket / VLESS+XHTTP，可单选或全选，只监听 127.0.0.1 本地端口，经 Cloudflare Tunnel 暴露，客户端连域名 443 + TLS
 - 不需要证书、不需要 REALITY/Hy2，节点端口不对外开放，不用放行安全组
@@ -44,13 +44,15 @@ curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/install-argo
 curl -fsSL https://raw.githubusercontent.com/hello-y4/ArgoX-nd/main/uninstall.sh -o /tmp/uninstall.sh && sudo bash /tmp/uninstall.sh
 ```
 
-列清单确认后删除服务和配置；面板里的 Tunnel 与路由自己删。
+列清单确认后删除服务和配置（只删脚本自己的 unit/BBR，安装前原有同名 unit 还原，复用 Tunnel 时保留 cloudflared）；面板里的 Tunnel 与路由自己删。
 
 ## 自检
 
 ```bash
-bash install-argo-node.sh --self-test       # 配置/YAML/订阅服务，有 Xray/Mihomo 二进制时做内核校验
-bash install-argo-node.sh --self-test-warp  # WARP MASQUE 真实注册测试（测试设备不保存）
+bash install-argo-node.sh --self-test            # 配置/YAML/订阅服务/回滚行为，有 Xray/Mihomo 二进制时做内核校验
+bash install-argo-node.sh --self-test-scenarios  # dry-run 矩阵 6 组 + 订阅本地 200/404/429 实测
+bash install-argo-node.sh --self-test-warp       # WARP MASQUE 真实注册测试（测试设备不保存）
+bash install-argo-node.sh --self-test-lifecycle  # 生命周期只读检查 + 真机清单
 ```
 
 可选环境变量：`WARP_ENDPOINT`（WARP 端点 IP）。
