@@ -59,7 +59,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.27"
+SCRIPT_VERSION="0.3.28"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -627,6 +627,10 @@ check_install_dirs_not_symlink() {
     fi
   done
 }
+
+# 写凭据/汇总文件前先删符号链接本身：重定向/cp/chmod 都会跟随链接
+# 写穿到目标文件（改内容+权限），删链接后写的是新建普通文件。
+unlink_if_symlink() { [[ -L "$1" ]] && rm -f "$1"; return 0; }
 
 # 订阅文件/目录权限统一收放：on 时 argo-sub 组读（目录 750、文件 640）；
 # off 时完整回收——订阅文件 root:root 600、配置目录 root:root 700，
@@ -1428,6 +1432,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   rm -rf "$_masked_dir"
   log "self-test masked unit 完整回滚通过（类型记录/链接重建/不 chmod 目标）"
   _grep_code "apply_sub_perms" || die "self-test 失败：订阅权限统一收放缺失"
+  _grep_code "unlink_if_symlink" || die "self-test 失败：凭据文件符号链接防写穿缺失"
   _grep_code "check_install_dirs_not_symlink" || die "self-test 失败：目录符号链接 fail-closed 缺失"
   _grep_code "bbr_backup_exists" || die "self-test 失败：BBR 关闭应按备份记录判断"
   _grep_code '_scen_budget=$((6 \* (_scen_case_timeout + _scen_kill_after)' || die "self-test 失败：场景总预算应含 timeout 宽限"
@@ -3015,6 +3020,7 @@ if [[ "$TUNNEL_MODE" == quick ]]; then
   [[ "$NEED_WS" == 1 ]] && _routes="$_routes$WS_PATH=$WS_PORT,"
   [[ "$NEED_XHTTP" == 1 ]] && _routes="$_routes$XHTTP_PATH=$XHTTP_PORT,"
   [[ "$SUB_MODE" == on ]] && _routes="$_routes$SUB_PATH=$SUB_PORT,$CLASH_SUB_PATH=$SUB_PORT,"
+  unlink_if_symlink "$INSTALL_DIR/dispatch.py"; unlink_if_symlink "$CONFIG_DIR/dispatch.env"
   build_dispatch_py >"$INSTALL_DIR/dispatch.py"
   chmod 755 "$INSTALL_DIR/dispatch.py"
   umask 077
@@ -3094,6 +3100,7 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   # 随后 restart 报 Unit not found。自写 unit，token 放 600 环境文件。
   cloudflared service uninstall >/dev/null 2>&1 || true
   mkdir -p "$CONFIG_DIR"
+  unlink_if_symlink "$CONFIG_DIR/cloudflared.env"
   printf 'TUNNEL_TOKEN=%s\n' "$TUNNEL_TOKEN" >"$CONFIG_DIR/cloudflared.env"
   chmod 600 "$CONFIG_DIR/cloudflared.env"
   cat >/etc/systemd/system/cloudflared.service <<CF_SVC_EOF
@@ -3163,6 +3170,7 @@ for _pref in "$PREFERRED_HOST" "$PREFERRED_HOST2"; do
     LINKS_BLOCK="${LINKS_BLOCK}$XHTTP_LINK"
   fi
 done
+unlink_if_symlink "$CLASH_FILE"
 build_clash_yaml >"$CLASH_FILE"
 chmod 600 "$CLASH_FILE"
 
@@ -3176,6 +3184,7 @@ if [[ "$SUB_MODE" == on ]]; then
   done
   printf '%s' "$LINKS_BLOCK" | base64 -w0 >"$CONFIG_DIR/sub.txt"
   cp "$CLASH_FILE" "$CONFIG_DIR/clash.yaml"
+  unlink_if_symlink "$INSTALL_DIR/sub-server.py"
   build_sub_server_py >"$INSTALL_DIR/sub-server.py"
   chmod 755 "$INSTALL_DIR/sub-server.py"
   umask 077
@@ -3274,6 +3283,7 @@ if [[ "$SUB_MODE" == on ]]; then
 "
 fi
 umask 077
+unlink_if_symlink "$SUMMARY"
 cat >"$SUMMARY" <<EOF
 Argo 节点汇总（$(date '+%F %T')，脚本 v$SCRIPT_VERSION，无面板）
 Xray 版本:  $XRAY_VERSION
