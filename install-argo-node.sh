@@ -59,7 +59,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.24"
+SCRIPT_VERSION="0.3.25"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -937,22 +937,51 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   _scen_cleanup() { [[ -n "${_scen_tmp:-}" && -d "$_scen_tmp" ]] && rm -rf "$_scen_tmp"; }
   trap _scen_cleanup EXIT INT TERM
   _scen_case() { # $1=名称 $2..=期望子串；环境由调用方 export
+    # 每场景独立进程组运行，单独记录耗时/退出码/失败输出；超时后整组清理，
+    # 一个场景阻塞或失败不拖住其余场景，也不留子进程。
     local _name="$1"; shift
-    local _out
+    local _out _rc=0 _case_fail=0 _pid _start_ms _end_ms _elapsed_ms
     local _remain=$((_scen_deadline - SECONDS))
-    if [[ "$_remain" -le 0 ]]; then warn "场景 $_name 超过总超时 90s"; _scen_fail=1; return; fi
+    if [[ "$_remain" -le 0 ]]; then
+      warn "场景 $_name 未运行：超过总超时 90s（耗时 0ms，退出码 124）"
+      _scen_fail=1; return
+    fi
     [[ "$_remain" -gt 12 ]] && _remain=12
-    _scen_to=(); command -v timeout >/dev/null && _scen_to=(timeout "$_remain")
-    local _rc=0
-    _out="$(ASSUME_YES=1 "${_scen_to[@]}" bash "$0" --dry-run </dev/null 2>&1)" || _rc=$?
+    _scen_case_tmp="$(mktemp)"
+    _start_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
+    if command -v setsid >/dev/null && command -v timeout >/dev/null; then
+      ASSUME_YES=1 setsid timeout --signal=TERM --kill-after=2 "$_remain"         bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 &
+      _pid=$!
+      wait "$_pid" || _rc=$?
+      # timeout 只杀主进程时，独立进程组内残留子进程一并清理
+      if kill -0 -- "-$_pid" 2>/dev/null; then
+        kill -TERM -- "-$_pid" 2>/dev/null || true
+        sleep 1
+        kill -KILL -- "-$_pid" 2>/dev/null || true
+      fi
+    elif command -v timeout >/dev/null; then
+      ASSUME_YES=1 timeout --signal=TERM --kill-after=2 "$_remain"         bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 || _rc=$?
+    else
+      ASSUME_YES=1 bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 || _rc=$?
+    fi
+    _end_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
+    _elapsed_ms=$((_end_ms - _start_ms)); [[ "$_elapsed_ms" -lt 0 ]] && _elapsed_ms=0
+    _out="$(cat "$_scen_case_tmp")"; rm -f "$_scen_case_tmp"
     if [[ "$_rc" != 0 ]] || grep -q '\[x\]' <<<"$_out"; then
-      warn "场景 $_name dry-run 失败（退出码 $_rc${_scen_to:+，124=超时}）"; printf '%s\n' "$_out" | tail -5 >&2; _scen_fail=1; return
+      warn "场景 $_name dry-run 失败（耗时 ${_elapsed_ms}ms，退出码 $_rc，124=超时）"
+      printf '%s\n' "$_out" | tail -5 >&2
+      _scen_fail=1; return
     fi
     local _want
     for _want in "$@"; do
-      grep -qF "$_want" <<<"$_out" || { warn "场景 $_name 计划缺: $_want"; _scen_fail=1; }
+      grep -qF "$_want" <<<"$_out" || { warn "场景 $_name 计划缺: $_want"; _case_fail=1; }
     done
-    log "场景 $_name dry-run 计划断言完成"
+    if [[ "$_case_fail" == 1 ]]; then
+      warn "场景 $_name 断言失败（耗时 ${_elapsed_ms}ms，退出码 $_rc）"
+      printf '%s\n' "$_out" | tail -5 >&2
+      _scen_fail=1; return
+    fi
+    log "场景 $_name 通过（耗时 ${_elapsed_ms}ms，退出码 $_rc）"
   }
   export DOMAIN=node.example.com CF_PROTOCOL=http2 WS_PORT=21001 XHTTP_PORT=21002 \
     SUB_PORT=21003 DISPATCH_PORT=21000 WS_PATH=wsscen XHTTP_PATH=xhttpscen \
@@ -975,9 +1004,20 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   build_sub_server_py >"$_scen_tmp/sub-server.py"
   printf 'scen-sub-body' >"$_scen_tmp/sub.txt"
   printf 'scen-clash-body' >"$_scen_tmp/clash.yaml"
-  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout 30)
-  if "${_scen_timeout[@]}" python3 - "$_scen_tmp" <<'PYEOF'
-import os, socket, subprocess, sys, time, urllib.request, urllib.error
+  _scen_sub_remain=$((_scen_deadline - SECONDS))
+  [[ "$_scen_sub_remain" -gt 30 ]] && _scen_sub_remain=30
+  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout --signal=TERM --kill-after=2 "$_scen_sub_remain")
+  _scen_sub_start_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
+  _scen_sub_rc=0
+  if [[ "$_scen_sub_remain" -le 0 ]]; then
+    warn "场景订阅本地实测未运行：超过总超时 90s（耗时 0ms，退出码 124）"; _scen_fail=1
+  elif "${_scen_timeout[@]}" python3 - "$_scen_tmp" <<'PYEOF'
+import os, signal, socket, subprocess, sys, time, urllib.request, urllib.error
+# 外层 timeout 发 TERM 时转成异常走 finally，确保订阅子进程被 terminate/wait
+def _term(signum, frame):
+    raise SystemExit(124)
+signal.signal(signal.SIGTERM, _term)
+signal.signal(signal.SIGINT, _term)
 tmp = sys.argv[1]
 s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
 env = dict(os.environ, SUB_PORT=str(port), SUB_PATH="subscen",
@@ -1023,9 +1063,13 @@ finally:
         proc.kill(); proc.wait()
 PYEOF
   then
-    log "场景订阅本地实测通过（200/404/429）"
+    _scen_sub_end_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
+    log "场景订阅本地实测通过（200/404/429，耗时 $((_scen_sub_end_ms - _scen_sub_start_ms))ms，退出码 0）"
   else
-    warn "场景订阅本地实测失败"; _scen_fail=1
+    _scen_sub_rc=$?
+    _scen_sub_end_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
+    warn "场景订阅本地实测失败（耗时 $((_scen_sub_end_ms - _scen_sub_start_ms))ms，退出码 $_scen_sub_rc，124=超时）"
+    _scen_fail=1
   fi
   _scen_cleanup; trap - EXIT INT TERM
   [[ "$_scen_fail" == 0 ]] || die "场景测试有失败项（见上方）"
@@ -1250,6 +1294,72 @@ if [[ "$SELF_TEST" == 1 ]]; then
   [[ -f "$_rb_test_dir/marker" ]] || { rm -rf "$_rb_test_dir"; die "self-test 失败：模拟 die 未经 EXIT 调用回滚"; }
   rm -rf "$_rb_test_dir"
   log "self-test 回滚行为测试通过（普通模式 declare -F + die 经 EXIT 调回滚）"
+  # 行为测试：masked unit 完整回滚——原 unit 为符号链接（哨兵目标代替 /dev/null
+  # 以便检测 chmod 跟随），快照后被普通文件覆盖，die 经 EXIT 回滚须恢复链接
+  # 且绝不 chmod 链接目标；manifest 类型须为 l，即使 mode 被篡改为 777 也不执行。
+  _masked_dir="$(mktemp -d)"
+  sed -n '/^backup_rollback()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_masked_dir/fns.sh"
+  if ! MASKED_DIR="$_masked_dir" bash -c '
+    set -u
+    log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
+    die() { printf "[x] %s\n" "$*" >&2; exit 1; }
+    backup_unit_takeover() { :; }
+    systemctl() {
+      case "$1" in
+        is-enabled) echo masked ;;
+        is-active) echo inactive ;;
+        show) echo "" ;;
+        *) return 0 ;;
+      esac
+    }
+    sysctl() { echo testvalue; }
+    crontab() { return 1; }
+    CONFIG_DIR="$MASKED_DIR/etc/argo-node"
+    INSTALL_DIR="$MASKED_DIR/usr/local/argo-node"
+    SUMMARY="$MASKED_DIR/summary.txt"; CLASH_FILE="$MASKED_DIR/clash.yaml"
+    mkdir -p "$CONFIG_DIR" "$INSTALL_DIR"
+    printf "sentinel\n" >"$MASKED_DIR/dev-null-sentinel"; chmod 600 "$MASKED_DIR/dev-null-sentinel"
+    ln -s "$MASKED_DIR/dev-null-sentinel" "$CONFIG_DIR/argo-node.service"
+    printf "orig-config\n" >"$CONFIG_DIR/config.json"; chmod 640 "$CONFIG_DIR/config.json"
+    ROLLBACK_FILES=("$CONFIG_DIR/argo-node.service" "$CONFIG_DIR/config.json")
+    ROLLBACK_SERVICES=(argo-node)
+    TMPDIR_WORK="$(mktemp -d)"; chmod 700 "$TMPDIR_WORK"
+    source "$MASKED_DIR/fns.sh"
+    backup_rollback
+    # manifest 必须显式记录类型 l 与链接目标
+    awk -F"\t" -v t="$MASKED_DIR/dev-null-sentinel" \
+      "\$3==\"l\" && \$5==t {found=1} END{exit !found}" "$TMPDIR_WORK/rollback/manifest" \
+      || { echo "manifest 未记录 symlink 类型/目标" >&2; exit 5; }
+    # 篡改 manifest 中 symlink 的 mode 为 777：恢复仍须跳过 chmod
+    awk -F"\t" "BEGIN{OFS=\"\t\"} \$3==\"l\" {\$4=\"777\"} {print}" \
+      "$TMPDIR_WORK/rollback/manifest" >"$TMPDIR_WORK/rollback/manifest.tampered"
+    mv "$TMPDIR_WORK/rollback/manifest.tampered" "$TMPDIR_WORK/rollback/manifest"
+    # 模拟安装覆盖：masked 链接被普通 unit 文件取代，配置被改
+    rm -f "$CONFIG_DIR/argo-node.service"
+    printf "# ArgoX-nd managed\n[Service]\n" >"$CONFIG_DIR/argo-node.service"
+    printf "new-config\n" >"$CONFIG_DIR/config.json"; chmod 644 "$CONFIG_DIR/config.json"
+    INSTALL_ROLLBACK_ARMED=1 INSTALL_SUCCEEDED=0 INSTALL_ROLLBACK_DONE=0 INSTALL_ERROR_LINE=""
+    trap on_install_exit EXIT
+    die "模拟安装中途失败"
+  ' 2>"$_masked_dir/err.log"; then
+    : # die 非零退出是预期；下面验恢复结果（子 shell 已退出，文件在 MASKED_DIR）
+    true
+  else
+    cat "$_masked_dir/err.log" >&2; rm -rf "$_masked_dir"
+    die "self-test 失败：masked 回滚模拟 die 应非零退出"
+  fi
+  [[ -L "$_masked_dir/etc/argo-node/argo-node.service" ]] \
+    || { cat "$_masked_dir/err.log" >&2; rm -rf "$_masked_dir"; die "self-test 失败：masked unit 回滚后应恢复为符号链接"; }
+  [[ "$(readlink "$_masked_dir/etc/argo-node/argo-node.service")" == "$_masked_dir/dev-null-sentinel" ]] \
+    || { rm -rf "$_masked_dir"; die "self-test 失败：masked unit 回滚链接目标不正确"; }
+  [[ "$(stat -c '%a' "$_masked_dir/dev-null-sentinel")" == 600 ]] \
+    || { rm -rf "$_masked_dir"; die "self-test 失败：回滚 chmod 跟随符号链接改了目标权限"; }
+  grep -q '^orig-config$' "$_masked_dir/etc/argo-node/config.json" \
+    || { rm -rf "$_masked_dir"; die "self-test 失败：masked 回滚时普通文件未恢复"; }
+  [[ "$(stat -c '%a' "$_masked_dir/etc/argo-node/config.json")" == 640 ]] \
+    || { rm -rf "$_masked_dir"; die "self-test 失败：普通文件权限未恢复 640"; }
+  rm -rf "$_masked_dir"
+  log "self-test masked unit 完整回滚通过（类型记录/链接重建/不 chmod 目标）"
   # 快照前不 apt：backup_rollback 调用须在安装流程 apt-get install 之前
   _snap_line="$(grep -n '^backup_rollback$' "$0" | cut -d: -f1)"
   _apt_line="$(grep -n '^apt-get install' "$0" | head -1 | cut -d: -f1)"
@@ -1277,6 +1387,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _grep_code "external-dns-originals" || die "self-test 失败：CF 多条 DNS 记录快照缺失"
   _grep_code "_scen_deadline" || die "self-test 失败：场景总超时缺失"
   _grep_code "sub server exited early" || die "self-test 失败：场景进程存活检查缺失"
+  _grep_code "ftype=l" || die "self-test 失败：manifest 应记录符号链接类型"
+  _grep_code "符号链接按记录目标重建" || die "self-test 失败：回滚符号链接应按目标重建不 chmod"
+  _grep_code "_elapsed_ms" || die "self-test 失败：场景应独立记录耗时"
+  _grep_code "耗时.*退出码" || die "self-test 失败：场景应记录耗时与退出码"
   if _grep_code_e 'crontab[[:space:]]+(-[a-z]*[er]|/)'; then die "self-test 失败：不应整表写回 crontab（会覆盖外部修改）"; fi
   if _grep_code "/usr/local/bin/[a-z]"; then die "self-test 失败：本项目不应写 ops 命令到 /usr/local/bin"; fi
   if _grep_code "iptable[s]"; then die "self-test 失败：本项目不应有 hop/iptables 逻辑"; fi
@@ -1875,15 +1989,25 @@ backup_rollback() {
   backup_unit_takeover
   mkdir -p "$TMPDIR_WORK/rollback"
   : >"$TMPDIR_WORK/rollback/manifest"
-  local i=0 f mode
+  local i=0 f mode ftype target
   for f in "${ROLLBACK_FILES[@]}"; do
     if [[ -e "$f" || -L "$f" ]]; then
       cp -a "$f" "$TMPDIR_WORK/rollback/$i"
-      # 符号链接（如 masked ->/dev/null）不记权限：stat/chmod 会跟随到目标
-      if [[ -L "$f" ]]; then mode="-"; else mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"; fi
-      printf '%s\t1\t%s\t%s\n' "$i" "$mode" "$f" >>"$TMPDIR_WORK/rollback/manifest"
+      # manifest 显式记录类型：l=符号链接 f=普通文件 d=目录 o=其他。
+      # 符号链接（如 masked ->/dev/null）只记链接目标、不记权限：
+      # stat/chmod 会跟随链接改到目标（如 /dev/null 本身），恢复时必须跳过。
+      if [[ -L "$f" ]]; then
+        ftype=l; mode="-"; target="$(readlink "$f")"
+      elif [[ -f "$f" ]]; then
+        ftype=f; mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"; target="-"
+      elif [[ -d "$f" ]]; then
+        ftype=d; mode="$(stat -c '%a' "$f" 2>/dev/null || echo 755)"; target="-"
+      else
+        ftype=o; mode="-"; target="-"
+      fi
+      printf '%s\t1\t%s\t%s\t%s\t%s\n' "$i" "$ftype" "$mode" "$target" "$f" >>"$TMPDIR_WORK/rollback/manifest"
     else
-      printf '%s\t0\t-\t%s\n' "$i" "$f" >>"$TMPDIR_WORK/rollback/manifest"
+      printf '%s\t0\t-\t-\t-\t%s\n' "$i" "$f" >>"$TMPDIR_WORK/rollback/manifest"
     fi
     i=$((i+1))
   done
@@ -2010,22 +2134,53 @@ restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配
 restore_rollback() {
   [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
   RB_FAILURES=()
-  local i exists mode f
-  while IFS=$'\t' read -r i exists mode f; do
+  local i exists ftype mode target f
+  local -a _mf=()
+  while IFS=$'\t' read -ra _mf; do
+    # 新格式 6 字段：i/exists/type/mode/target/path；兼容旧 4 字段 i/exists/mode/path
+    if [[ "${#_mf[@]}" -ge 6 ]]; then
+      i="${_mf[0]}"; exists="${_mf[1]}"; ftype="${_mf[2]}"; mode="${_mf[3]}"; target="${_mf[4]}"; f="${_mf[5]}"
+    elif [[ "${#_mf[@]}" == 4 ]]; then
+      i="${_mf[0]}"; exists="${_mf[1]}"; mode="${_mf[2]}"; f="${_mf[3]}"; target="-"
+      if [[ -L "$TMPDIR_WORK/rollback/$i" ]]; then
+        ftype=l; mode="-"; target="$(readlink "$TMPDIR_WORK/rollback/$i" 2>/dev/null || echo -)"
+      elif [[ -d "$TMPDIR_WORK/rollback/$i" ]]; then ftype=d
+      elif [[ -e "$TMPDIR_WORK/rollback/$i" ]]; then ftype=f
+      else ftype="-"; fi
+    else
+      RB_FAILURES+=("manifest 行格式异常（字段数 ${#_mf[@]}），跳过")
+      continue
+    fi
     if ! rollback_path_ok "$f"; then
       RB_FAILURES+=("跳过白名单外路径: ${f:-<空>}")
       continue
     fi
     if [[ "$exists" == 1 ]]; then
-      mkdir -p "$(dirname "$f")" || { RB_FAILURES+=("建目录失败: $(dirname "$f")"); continue; }
-      if [[ -L "$TMPDIR_WORK/rollback/$i" || -L "$f" ]]; then
-        rm -f "$f" || { RB_FAILURES+=("删现文件/链接失败: $f"); continue; }
-      fi
-      if [[ ! -e "$TMPDIR_WORK/rollback/$i" && ! -L "$TMPDIR_WORK/rollback/$i" ]]; then
+      # 先确认备份在，再动现文件，避免备份缺失时先删后报
+      if [[ "$ftype" != l && ! -e "$TMPDIR_WORK/rollback/$i" && ! -L "$TMPDIR_WORK/rollback/$i" ]]; then
         RB_FAILURES+=("备份文件缺失: $f"); continue
       fi
+      mkdir -p "$(dirname "$f")" || { RB_FAILURES+=("建目录失败: $(dirname "$f")"); continue; }
+      if [[ "$ftype" == l ]]; then
+        # 符号链接按记录目标重建，绝不 chmod（会跟随改到目标，如 /dev/null）
+        if [[ -z "${target:-}" || "$target" == "-" ]]; then
+          target="$(readlink "$TMPDIR_WORK/rollback/$i" 2>/dev/null || true)"
+        fi
+        if [[ -z "${target:-}" ]]; then
+          RB_FAILURES+=("符号链接目标缺失，未恢复: $f"); continue
+        fi
+        rm -f "$f" || { RB_FAILURES+=("删现文件/链接失败: $f"); continue; }
+        ln -s "$target" "$f" || { RB_FAILURES+=("符号链接恢复失败: $f -> $target"); continue; }
+        [[ "$(readlink "$f" 2>/dev/null)" == "$target" ]] \
+          || RB_FAILURES+=("符号链接恢复校验失败: $f -> $target")
+        continue
+      fi
+      if [[ -L "$f" ]]; then
+        rm -f "$f" || { RB_FAILURES+=("删现文件/链接失败: $f"); continue; }
+      fi
       cp -a "$TMPDIR_WORK/rollback/$i" "$f" || { RB_FAILURES+=("文件恢复失败: $f"); continue; }
-      if [[ "$mode" != "-" && ! -L "$f" ]]; then
+      # chmod 只对普通文件/目录；符号链接与特殊文件一律跳过
+      if [[ ( "$ftype" == f || "$ftype" == d ) && "$mode" =~ ^[0-7]+$ && ! -L "$f" ]]; then
         chmod "$mode" "$f" 2>/dev/null || RB_FAILURES+=("权限恢复失败: $f ($mode)")
       fi
     else
