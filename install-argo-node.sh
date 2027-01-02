@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.19"
+SCRIPT_VERSION="0.3.20"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -790,6 +790,15 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
   local base="https://api.cloudflareclient.com/v0a4471"
   local ver="a-6.35-4471" host_name wg_pub reg_id reg_token
   host_name="$(hostname)"
+  # POST 成功但 enroll 失败时中间状态持久化（600），重跑续 enroll 不重复注册；
+  # self-test-warp 不落盘。pending 不进回滚清单：远端设备已建，删了就无法复用。
+  local pending=""
+  [[ "${SELF_TEST_WARP:-0}" == 1 ]] || pending="$CONFIG_DIR/warp-reg-pending.json"
+  if [[ -n "$pending" && -f "$pending" ]] && jq -e '.id and .token and .privateKey' "$pending" >/dev/null 2>&1; then
+    reg_id="$(jq -r '.id' "$pending")"; reg_token="$(jq -r '.token' "$pending")"
+    jq -r '.privateKey' "$pending" >"$TMPDIR_WORK/masque-key.pem"; chmod 600 "$TMPDIR_WORK/masque-key.pem"
+    log "检测到未完成 WARP 注册（POST 已成功），续 enroll，不重复注册"
+  else
   # 注册先要一个 WireGuard 公钥占位（enroll MASQUE 密钥时会替换它）
   openssl genpkey -algorithm X25519 -out "$TMPDIR_WORK/wg.pem" >/dev/null 2>&1 || return 1
   wg_pub="$(openssl pkey -in "$TMPDIR_WORK/wg.pem" -pubout -outform DER 2>/dev/null \
@@ -804,26 +813,37 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     --data @"$TMPDIR_WORK/warp-reg-body.json" \
-    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null || return 1
+    -o "$TMPDIR_WORK/warp-reg-resp.json" 2>/dev/null \
+    || { warn "WARP 注册 POST 失败/超时：无法确认远端是否已建设备记录，未盲重试"; return 1; }
   reg_id="$(jq -r '.id // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
   reg_token="$(jq -r '.token // empty' "$TMPDIR_WORK/warp-reg-resp.json")"
-  [[ -n "$reg_id" && -n "$reg_token" ]] || return 1
-  # enroll ECDSA P-256 密钥
+  [[ -n "$reg_id" && -n "$reg_token" ]] || { warn "WARP 注册响应无 id/token（POST 超时丢响应时无法确认远端是否已建设备，下次可能重新注册）"; return 1; }
+  # enroll ECDSA P-256 密钥（先生成，pending 里一并保存以便续 enroll）
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
     -out "$TMPDIR_WORK/masque-key.pem" >/dev/null 2>&1 || return 1
+  if [[ -n "$pending" ]]; then
+    mkdir -p "$CONFIG_DIR"
+    ( umask 077; jq -n --arg id "$reg_id" --arg token "$reg_token" \
+        --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
+        '{id:$id, token:$token, privateKey:$priv}' >"$pending.tmp" ) \
+      && chmod 600 "$pending.tmp" && mv "$pending.tmp" "$pending" \
+      || { warn "WARP 中间状态保存失败，enroll 失败后将无法复用本次注册"; rm -f "$pending.tmp"; }
+  fi
+  fi
   local pub_der_b64
   pub_der_b64="$(openssl pkey -in "$TMPDIR_WORK/masque-key.pem" -pubout -outform DER 2>/dev/null | base64 -w0)"
   [[ -n "$pub_der_b64" ]] || return 1
   jq -n --arg key "$pub_der_b64" --arg name "$host_name" \
     '{key:$key, key_type:"secp256r1", tunnel_type:"masque", name:$name}' \
     >"$TMPDIR_WORK/warp-enroll-body.json"
-  # enroll PATCH 同样不自动重试，失败回退直连，重跑复用/重注册
+  # enroll PATCH 同样不自动重试；失败保留 pending，重跑续 enroll
   printf 'header = "Authorization: Bearer %s"\n' "$reg_token" \
     | curl -fsS --connect-timeout 10 --max-time 20 -K - -X PATCH "$base/reg/$reg_id" \
     -H "CF-Client-Version: $ver" -H "User-Agent: WARP for Android" \
     -H "Content-Type: application/json" \
     --data @"$TMPDIR_WORK/warp-enroll-body.json" \
-    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null || return 1
+    -o "$TMPDIR_WORK/warp-enroll-resp.json" 2>/dev/null \
+    || { warn "WARP enroll 失败，中间状态已保留，重跑续 enroll 不重复注册"; return 1; }
   jq -n \
     --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
     --slurpfile r "$TMPDIR_WORK/warp-enroll-resp.json" '
@@ -835,7 +855,9 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
        endpoint: (($c.peers[0].endpoint.v4 // "162.159.198.2")
                   | sub(":[0-9]+$"; ""))}' \
     >"$TMPDIR_WORK/warp-reg.json" || return 1
-  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null
+  jq -e '.publicKey and (.address | length > 0)' "$TMPDIR_WORK/warp-reg.json" >/dev/null || return 1
+  [[ -n "$pending" ]] && rm -f "$pending"  # enroll 完成，中间状态作废
+  return 0
 }
 if [[ "$SELF_TEST_LIFECYCLE" == 1 ]]; then
   echo "== 生命周期只读检查（不改系统）=="
@@ -1076,67 +1098,105 @@ if [[ "$SELF_TEST" == 1 ]]; then
   else
     warn "self-test 未找到 Xray 二进制，跳过内核校验（正式安装时会校验）"
   fi
-  if grep -q "find /roo[t] /tmp" "$0"; then die "self-test 失败：cleanup 不应通配扫描删除"; fi
-  if grep -q "backup-[*]" "$0"; then die "self-test 失败：不应删除 backup 通配目录"; fi
-  grep -q '_expected.*==.*_actual' "$0" || die "self-test 失败：校验 die 路径缺失"
-  grep -q "backup_bbr_prev" "$0" || die "self-test 失败：BBR 备份逻辑缺失"
-  grep -q "bbr-prev.txt" "$0" || die "self-test 失败：BBR 记录文件缺失"
-  grep -q "on_install_error" "$0" || die "self-test 失败：失败恢复逻辑缺失"
-  if grep -q "ufw allo[w]" "$0"; then die "self-test 失败：Tunnel 模式不应放行防火墙"; fi
-  grep -q 'BBR_MODE="${BBR_MODE:-on}"' "$0" || die "self-test 失败：BBR_MODE 应尊重用户 off"
-  grep -q "old_own_ports" "$0" || die "self-test 失败：端口预检应排除旧安装端口"
-  grep -q "BoundedSemaphore(32)" "$0" || die "self-test 失败：订阅并发限制缺失"
-  grep -q "rate_ok" "$0" || die "self-test 失败：订阅限速缺失"
-  grep -q "MAX_BODY = 5" "$0" || die "self-test 失败：订阅响应上限缺失"
-  grep -q "ProtectSystem=strict" "$0" || die "self-test 失败：订阅 unit 沙箱缺失"
-  grep -q "os-release" "$0" || die "self-test 失败：发行版检测缺失"
-  grep -q '_sub_code.*== 200' "$0" || die "self-test 失败：装完订阅验证缺失"
-  grep -q "backup_rollback" "$0" || die "self-test 失败：真回滚备份缺失"
-  grep -q "restore_rollback" "$0" || die "self-test 失败：真回滚恢复缺失"
-  grep -q "cloudflared.list.bak-argo" "$0" || die "self-test 失败：apt 源应备份不删除"
-  if grep -q "rm -f /etc/apt/sources.list.d/cloudflare[d]" "$0"; then die "self-test 失败：不应直接删除 cloudflared 源"; fi
-  grep -q "restore_bbr_prev" "$0" || die "self-test 失败：BBR 恢复逻辑缺失"
-  grep -q 'A-Za-z0-9/_-' "$0" || die "self-test 失败：路径字符集校验缺失"
-  grep -q "ensure_sub_user" "$0" || die "self-test 失败：订阅低权限用户缺失"
-  grep -q "User=[a]rgo-sub" "$0" || die "self-test 失败：订阅 unit 应降权运行"
-  grep -q "Group=[a]rgo-sub" "$0" || die "self-test 失败：订阅 unit 组缺失"
-  grep -q "chmod 640" "$0" || die "self-test 失败：订阅文件组读权限缺失"
-  grep -q "SELF_TEST_SCENARIOS" "$0" || die "self-test 失败：场景测试缺失"
-  grep -q "# ArgoX-nd manage[d]" "$0" || die "self-test 失败：BBR 所有权标记缺失"
-  grep -q "bbr_conf_is_ours" "$0" || die "self-test 失败：BBR 应只认标记"
-  grep -q "bbr-conf-orig.txt" "$0" || die "self-test 失败：用户 BBR 原文件备份缺失"
-  grep -q "ROLLBACK_SERVICES" "$0" || die "self-test 失败：回滚应记录服务启用状态"
-  grep -q "sub-server.py" "$0" || die "self-test 失败：回滚应含订阅脚本"
-  grep -q "dispatch.py" "$0" || die "self-test 失败：回滚应含分流脚本"
-  grep -c "cloudflared.list.bak-argo" "$0" | grep -qv "^[0-2]$" || die "self-test 失败：apt 源应尝试恢复验证"
-  grep -q "sysctl-runtime" "$0" || die "self-test 失败：回滚应恢复 BBR 运行参数"
-  grep -q "is-active" "$0" || die "self-test 失败：回滚应记录服务 active 状态"
-  grep -q "geoip.dat" "$0" || die "self-test 失败：回滚应含 geoip"
-  grep -q "timeout = 10" "$0" || die "self-test 失败：订阅 socket 超时缺失"
-  grep -q "BoundedServer" "$0" || die "self-test 失败：订阅线程应受信号量约束"
-  grep -q "MAX_RATE_IPS = 4096" "$0" || die "self-test 失败：订阅限流应有 IP 上限"
-  grep -q "len(RATE) > 1024" "$0" || die "self-test 失败：订阅限速记录应清理"
-  grep -q -- "--connect-timeout" "$0" || die "self-test 失败：下载连接超时缺失"
-  grep -q -- "--retry-max-time" "$0" || die "self-test 失败：下载重试总超时缺失"
-  grep -q "SELF_TEST_LIFECYCLE" "$0" || die "self-test 失败：生命周期测试缺失"
-  if grep -q "acme[.]sh" "$0"; then die "self-test 失败：本项目不应装 acme"; fi
+  # 静态断言防自匹配：排除自检断言行本身，只查业务代码
+  _grep_code() { ( set +o pipefail; grep -v 'self-test 失败' "$0" | grep -q -- "$@" ); }
+  _grep_code_e() { ( set +o pipefail; grep -v 'self-test 失败' "$0" | grep -qE -- "$1" ); }
+  if _grep_code "find /roo[t] /tmp"; then die "self-test 失败：cleanup 不应通配扫描删除"; fi
+  if _grep_code "backup-[*]"; then die "self-test 失败：不应删除 backup 通配目录"; fi
+  _grep_code '_expected.*==.*_actual' || die "self-test 失败：校验 die 路径缺失"
+  _grep_code "backup_bbr_prev" || die "self-test 失败：BBR 备份逻辑缺失"
+  _grep_code "bbr-prev.txt" || die "self-test 失败：BBR 记录文件缺失"
+  _grep_code "on_install_error" || die "self-test 失败：失败恢复逻辑缺失"
+  if _grep_code "ufw allo[w]"; then die "self-test 失败：Tunnel 模式不应放行防火墙"; fi
+  _grep_code 'BBR_MODE="${BBR_MODE:-on}"' || die "self-test 失败：BBR_MODE 应尊重用户 off"
+  _grep_code "old_own_ports" || die "self-test 失败：端口预检应排除旧安装端口"
+  _grep_code "BoundedSemaphore(32)" || die "self-test 失败：订阅并发限制缺失"
+  _grep_code "rate_ok" || die "self-test 失败：订阅限速缺失"
+  _grep_code "MAX_BODY = 5" || die "self-test 失败：订阅响应上限缺失"
+  _grep_code "ProtectSystem=strict" || die "self-test 失败：订阅 unit 沙箱缺失"
+  _grep_code "os-release" || die "self-test 失败：发行版检测缺失"
+  _grep_code '_sub_code.*== 200' || die "self-test 失败：装完订阅验证缺失"
+  _grep_code "backup_rollback" || die "self-test 失败：真回滚备份缺失"
+  _grep_code "restore_rollback" || die "self-test 失败：真回滚恢复缺失"
+  _grep_code "cloudflared.list.bak-argo" || die "self-test 失败：apt 源应备份不删除"
+  if _grep_code "rm -f /etc/apt/sources.list.d/cloudflare[d]"; then die "self-test 失败：不应直接删除 cloudflared 源"; fi
+  _grep_code "restore_bbr_prev" || die "self-test 失败：BBR 恢复逻辑缺失"
+  _grep_code 'A-Za-z0-9/_-' || die "self-test 失败：路径字符集校验缺失"
+  _grep_code "ensure_sub_user" || die "self-test 失败：订阅低权限用户缺失"
+  _grep_code "User=[a]rgo-sub" || die "self-test 失败：订阅 unit 应降权运行"
+  _grep_code "Group=[a]rgo-sub" || die "self-test 失败：订阅 unit 组缺失"
+  _grep_code "chmod 640" || die "self-test 失败：订阅文件组读权限缺失"
+  _grep_code "SELF_TEST_SCENARIOS" || die "self-test 失败：场景测试缺失"
+  _grep_code "# ArgoX-nd manage[d]" || die "self-test 失败：BBR 所有权标记缺失"
+  _grep_code "bbr_conf_is_ours" || die "self-test 失败：BBR 应只认标记"
+  _grep_code "bbr-conf-orig.txt" || die "self-test 失败：用户 BBR 原文件备份缺失"
+  _grep_code "ROLLBACK_SERVICES" || die "self-test 失败：回滚应记录服务启用状态"
+  _grep_code "sub-server.py" || die "self-test 失败：回滚应含订阅脚本"
+  _grep_code "dispatch.py" || die "self-test 失败：回滚应含分流脚本"
+  grep -v 'self-test 失败' "$0" | grep -c "cloudflared.list.bak-argo" | grep -qv "^[0-2]$" || die "self-test 失败：apt 源应尝试恢复验证"
+  _grep_code "sysctl-runtime" || die "self-test 失败：回滚应恢复 BBR 运行参数"
+  _grep_code "is-active" || die "self-test 失败：回滚应记录服务 active 状态"
+  _grep_code "geoip.dat" || die "self-test 失败：回滚应含 geoip"
+  _grep_code "timeout = 10" || die "self-test 失败：订阅 socket 超时缺失"
+  _grep_code "BoundedServer" || die "self-test 失败：订阅线程应受信号量约束"
+  _grep_code "MAX_RATE_IPS = 4096" || die "self-test 失败：订阅限流应有 IP 上限"
+  _grep_code "len(RATE) > 1024" || die "self-test 失败：订阅限速记录应清理"
+  _grep_code "--connect-timeout" || die "self-test 失败：下载连接超时缺失"
+  _grep_code "--retry-max-time" || die "self-test 失败：下载重试总超时缺失"
+  _grep_code "SELF_TEST_LIFECYCLE" || die "self-test 失败：生命周期测试缺失"
+  if _grep_code "acme[.]sh"; then die "self-test 失败：本项目不应装 acme"; fi
   [[ "$(head -1 "$0")" == '#!/usr/bin/env bash' ]] || die "self-test 失败：shebang 应为第一行"
   [[ "$(grep -c '^on_install_error()' "$0")" == 1 ]] || die "self-test 失败：on_install_error 应只定义一次"
-  grep -q "rollback_path_ok" "$0" || die "self-test 失败：回滚白名单缺失"
-  if grep -q "ssl[.]wrap_socket" "$0"; then die "self-test 失败：订阅不应本地 TLS 包装"; fi
-  grep -q 'BoundedServer(("127.0.0.1"' "$0" || die "self-test 失败：订阅应只监听回环"
-  grep -q "CLIENT_UUID.*=~" "$0" || die "self-test 失败：UUID 格式校验缺失"
-  if grep -E 'curl.*-X (POST|PATCH)' "$0" | grep -q -- '--retr[y]'; then die "self-test 失败：WARP 注册不应自动重试"; fi
-  grep -q "_scen_cleanup" "$0" || die "self-test 失败：场景测试应有 trap 清理"
-  if grep -q 'echo cub[i]c' "$0"; then die "self-test 失败：BBR 读取失败不应猜值"; fi
-  grep -q "on_install_exit" "$0" || die "self-test 失败：EXIT 统一回滚入口缺失"
-  grep -q "INSTALL_ROLLBACK_DONE" "$0" || die "self-test 失败：回滚防重复缺失"
-  grep -q "RB_FAILURES" "$0" || die "self-test 失败：回滚失败清单缺失"
-  grep -q "external-cf-state" "$0" || die "self-test 失败：CF 外部修改记录缺失"
-  grep -q "external-dns-original" "$0" || die "self-test 失败：DNS 原记录备份缺失"
-  grep -q "argo_sub_policy=retain-if-created" "$0" || die "self-test 失败：argo-sub 保留策略未记录"
-  if grep -q 'install-argo-node.sh.\[0-9\]' "$0"; then die "self-test 失败：清理不应通配删临时文件"; fi
-  if grep -E 'curl.*Authorization: Bearer \$' "$0" >/dev/null; then die "self-test 失败：token 不应进 curl 命令行"; fi
+  _grep_code "rollback_path_ok" || die "self-test 失败：回滚白名单缺失"
+  if _grep_code "ssl[.]wrap_socket"; then die "self-test 失败：订阅不应本地 TLS 包装"; fi
+  _grep_code 'BoundedServer(("127.0.0.1"' || die "self-test 失败：订阅应只监听回环"
+  _grep_code "CLIENT_UUID.*=~" || die "self-test 失败：UUID 格式校验缺失"
+  if ( set +o pipefail; grep -v 'self-test 失败' "$0" | grep -E 'curl.*-X (POST|PATCH)' | grep -q -- '--retr[y]' ); then die "self-test 失败：WARP 注册不应自动重试"; fi
+  _grep_code "_scen_cleanup" || die "self-test 失败：场景测试应有 trap 清理"
+  if _grep_code 'echo cub[i]c'; then die "self-test 失败：BBR 读取失败不应猜值"; fi
+  _grep_code "on_install_exit" || die "self-test 失败：EXIT 统一回滚入口缺失"
+  _grep_code "INSTALL_ROLLBACK_DONE" || die "self-test 失败：回滚防重复缺失"
+  _grep_code "RB_FAILURES" || die "self-test 失败：回滚失败清单缺失"
+  _grep_code "external-cf-state" || die "self-test 失败：CF 外部修改记录缺失"
+  _grep_code "external-dns-original" || die "self-test 失败：DNS 原记录备份缺失"
+  _grep_code "argo_sub_policy=retain-if-created" || die "self-test 失败：argo-sub 保留策略未记录"
+  if _grep_code 'install-argo-node.sh.\[0-9\]'; then die "self-test 失败：清理不应通配删临时文件"; fi
+  if _grep_code_e 'curl.*Authorization: Bearer \$'; then die "self-test 失败：token 不应进 curl 命令行"; fi
+  # 行为测试：回滚函数不在 SELF_TEST_WARP 分支内，普通模式可达；模拟 die 经 EXIT 调回滚
+  _warp_if="$(grep -n '^if \[\[ "$SELF_TEST_WARP" == 1 \]\]; then' "$0" | cut -d: -f1)"
+  _warp_fi="$(awk -v s="$_warp_if" 'NR>s && /^fi$/{print NR; exit}' "$0")"
+  _err_def="$(grep -n '^on_install_error()' "$0" | cut -d: -f1)"
+  _exit_def="$(grep -n '^on_install_exit()' "$0" | cut -d: -f1)"
+  [[ -n "$_warp_if" && -n "$_warp_fi" && "$_err_def" -gt "$_warp_fi" && "$_exit_def" -gt "$_warp_fi" ]] \
+    || die "self-test 失败：回滚函数应在 SELF_TEST_WARP 分支外定义（warp $_warp_if-$_warp_fi, err $_err_def）"
+  _rb_test_dir="$(mktemp -d)"
+  sed -n '/^on_install_error()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_rb_test_dir/fns.sh"
+  if RB_MARKER="$_rb_test_dir/marker" RB_FNS="$_rb_test_dir/fns.sh" bash -c '
+    set -u
+    die() { printf "[x] %s\n" "$*" >&2; exit 1; }
+    warn() { printf "[!] %s\n" "$*" >&2; }
+    restore_rollback() { touch "$RB_MARKER"; return 0; }
+    INSTALL_ROLLBACK_ARMED=1 INSTALL_SUCCEEDED=0 INSTALL_ROLLBACK_DONE=0 INSTALL_ERROR_LINE=""
+    TMPDIR_WORK=/tmp/tmp.rbtest-nonexistent
+    source "$RB_FNS"
+    declare -F on_install_error >/dev/null || exit 3
+    declare -F on_install_exit >/dev/null || exit 4
+    trap on_install_exit EXIT
+    die "模拟安装失败"
+  ' 2>/dev/null; then
+    rm -rf "$_rb_test_dir"; die "self-test 失败：模拟 die 应非零退出"
+  fi
+  [[ -f "$_rb_test_dir/marker" ]] || { rm -rf "$_rb_test_dir"; die "self-test 失败：模拟 die 未经 EXIT 调用回滚"; }
+  rm -rf "$_rb_test_dir"
+  log "self-test 回滚行为测试通过（普通模式 declare -F + die 经 EXIT 调回滚）"
+  # 快照前不 apt：backup_rollback 调用须在安装流程 apt-get install 之前
+  _snap_line="$(grep -n '^backup_rollback$' "$0" | cut -d: -f1)"
+  _apt_line="$(grep -n '^apt-get install' "$0" | head -1 | cut -d: -f1)"
+  [[ -n "$_snap_line" && -n "$_apt_line" && "$_snap_line" -lt "$_apt_line" ]] \
+    || die "self-test 失败：回滚快照应在 apt 安装之前"
+  _grep_code "warp-reg-pending" || die "self-test 失败：WARP 中间状态持久化缺失"
+  _grep_code "unit-orig" || die "self-test 失败：unit 接管持久备份缺失"
+  _grep_code "_dns_query_ok" || die "self-test 失败：DNS 查询失败应停修改"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1241,27 +1301,39 @@ do_bbr() {
     warn "BBR 未开启（见上方原因）"
   fi
 }
-restore_bbr_prev() { # 还原 orig 文件/原始参数；只删带标记的脚本 conf；无记录且非脚本文件返回1不强行改
-  local _did=0
+restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文件并返回非零，不谎报成功
+  local _did=0 _fails=()
   if [[ -f /etc/argo-node/bbr-conf-orig.txt ]]; then
-    cp -a /etc/argo-node/bbr-conf-orig.txt "$BBR_CONF"
-    rm -f /etc/argo-node/bbr-conf-orig.txt
-    _did=1
+    if cp -a /etc/argo-node/bbr-conf-orig.txt "$BBR_CONF"; then _did=1
+    else _fails+=("还原用户 BBR 原文件失败: $BBR_CONF"); fi
   elif bbr_conf_is_ours; then
-    rm -f "$BBR_CONF"
-    _did=1
+    rm -f "$BBR_CONF" && _did=1 || _fails+=("删脚本 BBR conf 失败: $BBR_CONF")
   fi
   if [[ -f /etc/argo-node/bbr-prev.txt ]]; then
     local _cc _qd
     _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
     _qd="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
-    [[ -n "$_cc" ]] && sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 || true
-    [[ -n "$_qd" ]] && sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 || true
-    rm -f /etc/argo-node/bbr-prev.txt
+    if [[ -n "$_cc" ]]; then
+      sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 \
+        || _fails+=("恢复 congestion=$_cc 失败")
+    fi
+    if [[ -n "$_qd" ]]; then
+      sysctl -w "net.core.default_qdisc=$_qd" >/dev/null 2>&1 \
+        || _fails+=("恢复 qdisc=$_qd 失败")
+    fi
     _did=1
   fi
   # 还原了用户 orig conf 时按其内容生效
-  [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours && sysctl -p "$BBR_CONF" >/dev/null 2>&1 || true
+  if [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours; then
+    sysctl -p "$BBR_CONF" >/dev/null 2>&1 || _fails+=("应用用户 BBR 原文件失败: $BBR_CONF")
+  fi
+  if (( ${#_fails[@]} > 0 )); then
+    local _x; for _x in "${_fails[@]}"; do warn "BBR 恢复失败: $_x"; done
+    warn "BBR 原始备份保留在 /etc/argo-node/bbr-prev.txt 与 bbr-conf-orig.txt，未删除，可修复后重试"
+    return 1
+  fi
+  # 全部成功才删备份
+  rm -f /etc/argo-node/bbr-prev.txt /etc/argo-node/bbr-conf-orig.txt
   [[ "$_did" == 1 ]]
 }
 do_uninstall() {
@@ -1283,14 +1355,33 @@ do_uninstall() {
   for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel; do
     systemctl disable --now "$svc" >/dev/null 2>&1 || true
     rm -f "/etc/systemd/system/$svc.service"
+    # 安装前接管的用户同名 unit：卸载时还原持久备份
+    if [[ -f "/etc/argo-node/unit-orig/$svc.service" ]]; then
+      cp -a "/etc/argo-node/unit-orig/$svc.service" "/etc/systemd/system/$svc.service" \
+        && echo "已还原安装前原有 $svc.service" \
+        || echo "警告：还原原有 $svc.service 失败，备份在 /etc/argo-node/unit-orig/"
+    fi
   done
   if [[ "$reused" == 0 ]]; then
     systemctl disable --now cloudflared >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/cloudflared.service
+    if [[ -f /etc/argo-node/unit-orig/cloudflared.service ]]; then
+      cp -a /etc/argo-node/unit-orig/cloudflared.service /etc/systemd/system/cloudflared.service \
+        && echo "已还原安装前原有 cloudflared.service" \
+        || echo "警告：还原原有 cloudflared.service 失败，备份在 /etc/argo-node/unit-orig/"
+    fi
   fi
   systemctl daemon-reload
-  restore_bbr_prev || echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
-  rm -rf /usr/local/argo-node /etc/argo-node
+  local _bbr_ok=1
+  restore_bbr_prev || _bbr_ok=0
+  rm -rf /usr/local/argo-node
+  if [[ "$_bbr_ok" == 0 && ( -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ) ]]; then
+    echo "警告：BBR 恢复未成功，保留 /etc/argo-node 下 BBR 备份文件，其余配置已删"
+    find /etc/argo-node -mindepth 1 -maxdepth 1 ! -name 'bbr-prev.txt' ! -name 'bbr-conf-orig.txt' -exec rm -rf {} + 2>/dev/null || true
+  else
+    [[ "$_bbr_ok" == 0 ]] && echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
+    rm -rf /etc/argo-node
+  fi
   [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
   rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
   log "卸载完成（面板 Tunnel 自己删）"
@@ -1620,7 +1711,28 @@ ROLLBACK_FILES=(
   /run/systemd/system/multi-user.target.wants/cloudflared.service
 )
 ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
+unit_is_ours() { # $1=unit 路径：带脚本标记或已知 Description 才算脚本所有
+  [[ -f "$1" ]] || return 1
+  grep -q '^# ArgoX-nd managed$' "$1" && return 0
+  grep -qE '^Description=(Argo Node|Argo Quick Tunnel|Cloudflare Tunnel \(ArgoX-nd\))' "$1"
+}
+backup_unit_takeover() { # 安装前同名非脚本 unit 持久备份，卸载时还原；已有备份不覆盖
+  local svc f
+  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared; do
+    f="/etc/systemd/system/$svc.service"
+    [[ -f "$f" ]] || continue
+    unit_is_ours "$f" && continue
+    [[ -f "$CONFIG_DIR/unit-orig/$svc.service" ]] && continue
+    mkdir -p "$CONFIG_DIR/unit-orig"
+    if cp -a "$f" "$CONFIG_DIR/unit-orig/$svc.service"; then
+      log "检测到安装前原有 $svc.service（非脚本所有），已持久备份，卸载时还原"
+    else
+      die "备份原有 $svc.service 失败，拒绝覆盖用户 unit"
+    fi
+  done
+}
 backup_rollback() {
+  backup_unit_takeover
   mkdir -p "$TMPDIR_WORK/rollback"
   : >"$TMPDIR_WORK/rollback/manifest"
   local i=0 f mode
@@ -1913,8 +2025,11 @@ if [[ "$BBR_MODE" == on ]]; then
   fi
 else
   if bbr_conf_is_ours || [[ -f /etc/argo-node/bbr-conf-orig.txt || -f /etc/argo-node/bbr-prev.txt ]]; then
-    restore_bbr_prev || warn "无 BBR 原始记录，不改当前参数"
-    log "BBR_MODE=off，已移除脚本 BBR 配置并恢复原始参数/用户原文件"
+    if restore_bbr_prev; then
+      log "BBR_MODE=off，已移除脚本 BBR 配置并恢复原始参数/用户原文件"
+    else
+      warn "BBR_MODE=off，但原始参数/原文件恢复未完全成功（备份已保留，见上方）"
+    fi
   else
     log "BBR_MODE=off，跳过 BBR（无脚本 BBR 配置，用户同名文件不动）"
   fi
@@ -2000,6 +2115,7 @@ install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
 cat >/etc/systemd/system/argo-node.service <<EOF
 [Unit]
 Description=Argo Node (VLESS+WS / VLESS+XHTTP via Cloudflare Tunnel)
+# ArgoX-nd managed
 After=network.target nss-lookup.target
 
 [Service]
@@ -2068,14 +2184,26 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
     fi
   else
     log "Cloudflare 全自动：Tunnel $TUNNEL_NAME + 路径路由 + CNAME"
-    TUNNEL_ID="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$TUNNEL_NAME" 2>/dev/null \
-      | jq -r '[.result[]? | select(.deleted_at == null)][0].id // empty' 2>/dev/null || true)"
-    if [[ -z "$TUNNEL_ID" ]]; then
+    _tun_resp="$(cf_api GET "/accounts/$CF_ACCOUNT_ID/cfd_tunnel?name=$TUNNEL_NAME" 2>/dev/null || true)"
+    if ! jq -e '.success == true and (.result | type == "array")' <<<"$_tun_resp" >/dev/null 2>&1; then
+      warn "Tunnel 查询失败（非明确无结果），为免重复创建不新建，回退手动清单"
+      _tun_resp=""
+      TUNNEL_ID="__query_failed__"
+    else
+      TUNNEL_ID="$(jq -r '[.result[]? | select(.deleted_at == null)][0].id // empty' <<<"$_tun_resp")"
+    fi
+    if [[ "$TUNNEL_ID" == "__query_failed__" ]]; then
+      TUNNEL_ID=""
+    elif [[ -z "$TUNNEL_ID" ]]; then
       jq -n --arg name "$TUNNEL_NAME" '{name:$name, config_src:"cloudflare"}' \
         >"$TMPDIR_WORK/tunnel.json"
-      TUNNEL_ID="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null \
-        | jq -r '.result.id // empty' 2>/dev/null || true)"
-      [[ -n "$TUNNEL_ID" ]] && _tunnel_created=1
+      _tun_new="$(cf_api POST "/accounts/$CF_ACCOUNT_ID/cfd_tunnel" "$TMPDIR_WORK/tunnel.json" 2>/dev/null || true)"
+      if jq -e '.success == true' <<<"$_tun_new" >/dev/null 2>&1; then
+        TUNNEL_ID="$(jq -r '.result.id // empty' <<<"$_tun_new")"
+        [[ -n "$TUNNEL_ID" ]] && _tunnel_created=1
+      else
+        TUNNEL_ID=""; warn "Tunnel 创建未确认成功（.success 非 true），不继续全自动"
+      fi
     fi
     if [[ -z "$TUNNEL_ID" ]]; then
       warn "Tunnel 创建/查找失败（token 缺 Cloudflare Tunnel Edit 权限？），回退手动清单"
@@ -2116,27 +2244,42 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
       warn "Tunnel 路由写入失败，稍后在面板手动加公共主机名"
     fi
     _dns_resp="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null || true)"
-    _eid="$(jq -r '.result[0].id // empty' <<<"$_dns_resp" 2>/dev/null || true)"
-    if [[ -n "$_eid" ]]; then
+    _eid=""; _dns_query_ok=0
+    if jq -e '.success == true and (.result | type == "array")' <<<"$_dns_resp" >/dev/null 2>&1; then
+      _dns_query_ok=1
+      _eid="$(jq -r '.result[0].id // empty' <<<"$_dns_resp")"
+    else
+      warn "DNS 记录查询失败（非明确无记录），停止 DNS 修改，避免重复创建同名记录"
+    fi
+    if [[ "$_dns_query_ok" == 1 && -n "$_eid" ]]; then
       jq -c '.result[0] | {type,name,content,ttl,proxied}' <<<"$_dns_resp" \
-        >"$TMPDIR_WORK/rollback/external-dns-original.json" 2>/dev/null || true
+        >"$TMPDIR_WORK/rollback/external-dns-original.json" \
+        || { warn "DNS 原记录保存失败，停止 DNS 修改"; _dns_query_ok=0; }
     fi
     {
       echo "tunnel_id=$TUNNEL_ID"
       echo "tunnel_created=${_tunnel_created:-0}"
       echo "dns_record_id=$_eid"
-    } >"$TMPDIR_WORK/rollback/external-cf-state"
+    } >"$TMPDIR_WORK/rollback/external-cf-state" \
+      || { warn "外部状态记录写入失败，停止 DNS 修改"; _dns_query_ok=0; }
     jq -n --arg name "$DOMAIN" --arg target "$TUNNEL_ID.cfargotunnel.com" \
       '{type:"CNAME",name:$name,content:$target,ttl:1,proxied:true}' \
       >"$TMPDIR_WORK/cname.json"
-    if [[ -n "$_eid" ]]; then
+    if [[ "$_dns_query_ok" != 1 ]]; then
+      _dns_ok=0
+    elif [[ -n "$_eid" ]]; then
       cf_api PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$TMPDIR_WORK/cname.json" \
-        2>/dev/null | jq -e '.success' >/dev/null 2>&1 && _dns_ok=1
+        2>/dev/null | jq -e '.success == true' >/dev/null 2>&1 && _dns_ok=1
     else
       _dns_new="$(cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$TMPDIR_WORK/cname.json" 2>/dev/null || true)"
-      if jq -e '.success' <<<"$_dns_new" >/dev/null 2>&1; then
-        _dns_ok=1
-        jq -r '.result.id // empty' <<<"$_dns_new" >"$TMPDIR_WORK/rollback/external-dns-created-id"
+      if jq -e '.success == true' <<<"$_dns_new" >/dev/null 2>&1; then
+        _new_id="$(jq -r '.result.id // empty' <<<"$_dns_new")"
+        if [[ -n "$_new_id" ]] && printf '%s\n' "$_new_id" >"$TMPDIR_WORK/rollback/external-dns-created-id"; then
+          _dns_ok=1
+        else
+          warn "DNS 记录已创建但 ID 保存失败，回滚可能找不到该记录，请面板核对 $DOMAIN"
+          _dns_ok=0
+        fi
       fi
     fi
     if [[ "$_dns_ok" == 1 ]]; then
@@ -2168,6 +2311,7 @@ DISPATCH_ENV_EOF
   cat >/etc/systemd/system/argo-dispatch.service <<DISPATCH_SVC_EOF
 [Unit]
 Description=Argo Node Path Dispatcher (quick tunnel)
+# ArgoX-nd managed
 After=network.target
 
 [Service]
@@ -2192,6 +2336,7 @@ DISPATCH_SVC_EOF
   cat >/etc/systemd/system/argo-quick-tunnel.service <<QUICK_SVC_EOF
 [Unit]
 Description=Argo Quick Tunnel (trycloudflare)
+# ArgoX-nd managed
 After=network.target argo-dispatch.service
 
 [Service]
@@ -2239,6 +2384,7 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   cat >/etc/systemd/system/cloudflared.service <<CF_SVC_EOF
 [Unit]
 Description=Cloudflare Tunnel (ArgoX-nd)
+# ArgoX-nd managed
 After=network.target
 
 [Service]
@@ -2329,6 +2475,7 @@ EOF
   cat >/etc/systemd/system/argo-node-sub.service <<EOF
 [Unit]
 Description=Argo Node Subscription Short Links
+# ArgoX-nd managed
 After=network.target
 
 [Service]
