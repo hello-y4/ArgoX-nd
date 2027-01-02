@@ -59,7 +59,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.25"
+SCRIPT_VERSION="0.3.26"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -615,6 +615,45 @@ ensure_sub_user() {
   fi
 }
 
+# 订阅文件/目录权限统一收放：on 时 argo-sub 组读（目录 750、文件 640）；
+# off 时完整回收——订阅文件 root:root 600、配置目录 root:root 700，
+# 不能只停服务删 unit 就留组读权限（argo-sub 仍能读节点凭据）。
+# 符号链接绝不 chown/chmod 跟随到目标：off 时只删链接本身，on 时拒绝。
+apply_sub_perms() { # $1=on|off
+  local _mode="$1" _f
+  local -a _files=("$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env")
+  if [[ "$_mode" == on ]]; then
+    [[ -d "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || { warn "配置目录不存在或是符号链接，拒绝授予订阅权限: $CONFIG_DIR"; return 1; }
+    for _f in "${_files[@]}"; do
+      [[ -L "$_f" ]] && { warn "订阅文件是符号链接，拒绝授予组读权限: $_f"; return 1; }
+    done
+    chgrp argo-sub "$CONFIG_DIR" || return 1
+    chmod 750 "$CONFIG_DIR" || return 1
+    for _f in "${_files[@]}"; do
+      [[ -f "$_f" ]] || continue
+      chgrp argo-sub "$_f" || return 1
+      chmod 640 "$_f" || return 1
+    done
+  elif [[ "$_mode" == off ]]; then
+    for _f in "${_files[@]}"; do
+      if [[ -L "$_f" ]]; then
+        rm -f "$_f" || return 1   # 只删链接本身，不动目标文件
+      elif [[ -f "$_f" ]]; then
+        chown root:root "$_f" || return 1
+        chmod 600 "$_f" || return 1
+      fi
+    done
+    if [[ -L "$CONFIG_DIR" ]]; then
+      warn "配置目录是符号链接，不跟随修改目标权限: $CONFIG_DIR"; return 1
+    elif [[ -d "$CONFIG_DIR" ]]; then
+      chown root:root "$CONFIG_DIR" || return 1
+      chmod 700 "$CONFIG_DIR" || return 1
+    fi
+  else
+    warn "apply_sub_perms 参数只能是 on/off: $_mode"; return 1
+  fi
+}
+
 # ---------- 订阅短链服务（内嵌 Python） ----------
 build_sub_server_py() {
   cat <<'PYEOF'
@@ -931,8 +970,12 @@ LCEOF
 fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
-  _scen_fail=0
-  _scen_deadline=$((SECONDS + 90)) # 场景总超时：dry-run 矩阵+订阅实测整体上限
+  _scen_fail=0; _scen_not_run=0; _scen_timed_out=0
+  # 总预算按最坏耗时重算：6 场景×每场景 12s + 订阅实测 30s + 10s 缓冲，
+  # 旧 90s 小于 6×12+30=102s，慢机器会假失败/未跑完。
+  _scen_case_timeout=12; _scen_sub_timeout=30
+  _scen_budget=$((6 * _scen_case_timeout + _scen_sub_timeout + 10))
+  _scen_deadline=$((SECONDS + _scen_budget))
   _scen_tmp=""
   _scen_cleanup() { [[ -n "${_scen_tmp:-}" && -d "$_scen_tmp" ]] && rm -rf "$_scen_tmp"; }
   trap _scen_cleanup EXIT INT TERM
@@ -943,10 +986,10 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     local _out _rc=0 _case_fail=0 _pid _start_ms _end_ms _elapsed_ms
     local _remain=$((_scen_deadline - SECONDS))
     if [[ "$_remain" -le 0 ]]; then
-      warn "场景 $_name 未运行：超过总超时 90s（耗时 0ms，退出码 124）"
-      _scen_fail=1; return
+      warn "场景 $_name 未运行：超过总预算 ${_scen_budget}s（耗时 0ms，退出码 124）"
+      _scen_fail=1; _scen_not_run=$((_scen_not_run + 1)); return
     fi
-    [[ "$_remain" -gt 12 ]] && _remain=12
+    [[ "$_remain" -gt "$_scen_case_timeout" ]] && _remain="$_scen_case_timeout"
     _scen_case_tmp="$(mktemp)"
     _start_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
     if command -v setsid >/dev/null && command -v timeout >/dev/null; then
@@ -968,6 +1011,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     _elapsed_ms=$((_end_ms - _start_ms)); [[ "$_elapsed_ms" -lt 0 ]] && _elapsed_ms=0
     _out="$(cat "$_scen_case_tmp")"; rm -f "$_scen_case_tmp"
     if [[ "$_rc" != 0 ]] || grep -q '\[x\]' <<<"$_out"; then
+      [[ "$_rc" == 124 ]] && _scen_timed_out=$((_scen_timed_out + 1))
       warn "场景 $_name dry-run 失败（耗时 ${_elapsed_ms}ms，退出码 $_rc，124=超时）"
       printf '%s\n' "$_out" | tail -5 >&2
       _scen_fail=1; return
@@ -1005,12 +1049,13 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   printf 'scen-sub-body' >"$_scen_tmp/sub.txt"
   printf 'scen-clash-body' >"$_scen_tmp/clash.yaml"
   _scen_sub_remain=$((_scen_deadline - SECONDS))
-  [[ "$_scen_sub_remain" -gt 30 ]] && _scen_sub_remain=30
+  [[ "$_scen_sub_remain" -gt "$_scen_sub_timeout" ]] && _scen_sub_remain="$_scen_sub_timeout"
   _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout --signal=TERM --kill-after=2 "$_scen_sub_remain")
   _scen_sub_start_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
   _scen_sub_rc=0
   if [[ "$_scen_sub_remain" -le 0 ]]; then
-    warn "场景订阅本地实测未运行：超过总超时 90s（耗时 0ms，退出码 124）"; _scen_fail=1
+    warn "场景订阅本地实测未运行：超过总预算 ${_scen_budget}s（耗时 0ms，退出码 124）"
+    _scen_fail=1; _scen_not_run=$((_scen_not_run + 1))
   elif "${_scen_timeout[@]}" python3 - "$_scen_tmp" <<'PYEOF'
 import os, signal, socket, subprocess, sys, time, urllib.request, urllib.error
 # 外层 timeout 发 TERM 时转成异常走 finally，确保订阅子进程被 terminate/wait
@@ -1068,11 +1113,17 @@ PYEOF
   else
     _scen_sub_rc=$?
     _scen_sub_end_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
+    [[ "$_scen_sub_rc" == 124 ]] && _scen_timed_out=$((_scen_timed_out + 1))
     warn "场景订阅本地实测失败（耗时 $((_scen_sub_end_ms - _scen_sub_start_ms))ms，退出码 $_scen_sub_rc，124=超时）"
     _scen_fail=1
   fi
   _scen_cleanup; trap - EXIT INT TERM
-  [[ "$_scen_fail" == 0 ]] || die "场景测试有失败项（见上方）"
+  # 清理后核查：临时目录须已删（订阅子进程由 python finally terminate/wait，
+  # dry-run 子进程由独立进程组整组清理，残留会在上方计失败）
+  if [[ -n "${_scen_tmp:-}" && -e "$_scen_tmp" ]]; then
+    warn "场景测试临时目录未清理: $_scen_tmp"; _scen_fail=1
+  fi
+  [[ "$_scen_fail" == 0 ]] || die "场景测试未全部通过：超时 $_scen_timed_out 项、未运行 $_scen_not_run 项（总预算 ${_scen_budget}s，见上方）"
   log "场景测试通过：dry-run 矩阵 6 组 + 订阅 200/404/429。真机项未覆盖：首次/重复安装、端口变更、关订阅、warp/direct 切换、卸载后重装、Tunnel 真实连通"
   exit 0
 fi
@@ -1360,6 +1411,145 @@ if [[ "$SELF_TEST" == 1 ]]; then
     || { rm -rf "$_masked_dir"; die "self-test 失败：普通文件权限未恢复 640"; }
   rm -rf "$_masked_dir"
   log "self-test masked unit 完整回滚通过（类型记录/链接重建/不 chmod 目标）"
+  _grep_code "apply_sub_perms" || die "self-test 失败：订阅权限统一收放缺失"
+  _grep_code "bbr_backup_exists" || die "self-test 失败：BBR 关闭应按备份记录判断"
+  _grep_code '_scen_budget=$((6 \* _scen_case_timeout' || die "self-test 失败：场景总预算应按场景数重算"
+  _grep_code '"$CONFIG_DIR" "$INSTALL_DIR"' || die "self-test 失败：目录本身应入回滚 manifest"
+  # 行为测试：先 on 授予组读、再 off 完整回收（文件 600/目录 700/root:root），
+  # 且 off 对符号链接只删链接不改目标。chgrp/chown 打桩记录（自检环境未必
+  # 有 argo-sub 组），chmod 用真实文件系统断言组/其他位清零。
+  _subperm_dir="$(mktemp -d)"
+  sed -n '/^apply_sub_perms()/,/^}/p' "$0" >"$_subperm_dir/fns.sh"
+  if ! SUBPERM_DIR="$_subperm_dir" bash -c '
+    set -u
+    warn() { printf "[!] %s\n" "$*" >&2; }
+    CONFIG_DIR="$SUBPERM_DIR/etc/argo-node"; mkdir -p "$CONFIG_DIR"
+    chgrp() { echo "chgrp $*" >>"$SUBPERM_DIR/calls"; }
+    chown() { echo "chown $*" >>"$SUBPERM_DIR/calls"; }
+    source "$SUBPERM_DIR/fns.sh"
+    for f in sub.txt clash.yaml sub.env; do echo secret >"$CONFIG_DIR/$f"; chmod 644 "$CONFIG_DIR/$f"; done
+    chmod 755 "$CONFIG_DIR"
+    apply_sub_perms on || exit 11
+    [[ "$(stat -c %a "$CONFIG_DIR")" == 750 ]] || exit 12
+    for f in sub.txt clash.yaml sub.env; do [[ "$(stat -c %a "$CONFIG_DIR/$f")" == 640 ]] || exit 13; done
+    apply_sub_perms off || exit 14
+    [[ "$(stat -c %a "$CONFIG_DIR")" == 700 ]] || exit 15
+    for f in sub.txt clash.yaml sub.env; do [[ "$(stat -c %a "$CONFIG_DIR/$f")" == 600 ]] || exit 16; done
+    grep -q "chown root:root $CONFIG_DIR\$" "$SUBPERM_DIR/calls" || exit 17
+    grep -q "chown root:root $CONFIG_DIR/sub.txt" "$SUBPERM_DIR/calls" || exit 18
+    grep -q "chown root:root $CONFIG_DIR/clash.yaml" "$SUBPERM_DIR/calls" || exit 19
+    grep -q "chown root:root $CONFIG_DIR/sub.env" "$SUBPERM_DIR/calls" || exit 20
+    printf "sentinel\n" >"$SUBPERM_DIR/target"; chmod 644 "$SUBPERM_DIR/target"
+    rm -f "$CONFIG_DIR/sub.env"; ln -s "$SUBPERM_DIR/target" "$CONFIG_DIR/sub.env"
+    apply_sub_perms off || exit 21
+    [[ ! -e "$CONFIG_DIR/sub.env" && ! -L "$CONFIG_DIR/sub.env" ]] || exit 22
+    [[ "$(stat -c %a "$SUBPERM_DIR/target")" == 644 ]] || exit 23
+    grep -q "^sentinel$" "$SUBPERM_DIR/target" || exit 24
+  ' 2>"$_subperm_dir/err.log"; then
+    cat "$_subperm_dir/err.log" >&2; rm -rf "$_subperm_dir"
+    die "self-test 失败：SUB on->off 权限回收行为测试"
+  fi
+  rm -rf "$_subperm_dir"
+  log "self-test SUB 权限回收通过（on 750/640 -> off 700/600 root:root，链接不写穿）"
+  # 行为测试：目录入 manifest——已有目录回滚恢复模式/属主，安装前不存在的
+  # 目录回滚后删除（文件条目先删、目录条目最后）。
+  _dirmf_dir="$(mktemp -d)"
+  sed -n '/^backup_rollback()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_dirmf_dir/fns.sh"
+  if ! DIRMF_DIR="$_dirmf_dir" bash -c '
+    set -u
+    log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
+    die() { printf "[x] %s\n" "$*" >&2; exit 1; }
+    backup_unit_takeover() { :; }
+    systemctl() { case "$1" in is-enabled) echo disabled;; is-active) echo inactive;; show) echo "";; *) return 0;; esac; }
+    sysctl() { echo testvalue; }
+    crontab() { return 1; }
+    CONFIG_DIR="$DIRMF_DIR/etc/argo-node"; INSTALL_DIR="$DIRMF_DIR/usr/local/argo-node"
+    SUMMARY="$DIRMF_DIR/summary.txt"; CLASH_FILE="$DIRMF_DIR/clash.yaml"
+    mkdir -p "$CONFIG_DIR" "$INSTALL_DIR"; chmod 750 "$CONFIG_DIR"
+    printf "orig\n" >"$CONFIG_DIR/config.json"; chmod 600 "$CONFIG_DIR/config.json"
+    ROLLBACK_FILES=("$CONFIG_DIR/config.json" "$CONFIG_DIR" "$INSTALL_DIR")
+    ROLLBACK_SERVICES=(argo-node)
+    TMPDIR_WORK="$(mktemp -d)"; chmod 700 "$TMPDIR_WORK"
+    source "$DIRMF_DIR/fns.sh"
+    backup_rollback
+    awk -F"\t" -v p="$CONFIG_DIR" "\$6==p && \$3==\"d\" && \$4==\"750\" && \$7 ~ /:/ {found=1} END{exit !found}" \
+      "$TMPDIR_WORK/rollback/manifest" || { echo "manifest 未记录目录类型/模式/属主" >&2; exit 5; }
+    # 模拟订阅 on 改目录组权限 + 改配置后中途失败
+    chmod 755 "$CONFIG_DIR"; printf "new\n" >"$CONFIG_DIR/config.json"
+    INSTALL_ROLLBACK_ARMED=1 INSTALL_SUCCEEDED=0 INSTALL_ROLLBACK_DONE=0 INSTALL_ERROR_LINE=""
+    trap on_install_exit EXIT
+    die "模拟安装中途失败"
+  ' 2>"$_dirmf_dir/err.log"; then
+    : # die 非零退出是预期，下面验恢复结果
+  else
+    cat "$_dirmf_dir/err.log" >&2; rm -rf "$_dirmf_dir"
+    die "self-test 失败：目录 manifest 回滚模拟 die 应非零退出"
+  fi
+  [[ "$(stat -c %a "$_dirmf_dir/etc/argo-node")" == 750 ]] \
+    || { cat "$_dirmf_dir/err.log" >&2; rm -rf "$_dirmf_dir"; die "self-test 失败：回滚未恢复目录权限 750"; }
+  grep -q '^orig$' "$_dirmf_dir/etc/argo-node/config.json" \
+    || { rm -rf "$_dirmf_dir"; die "self-test 失败：目录回滚时文件未恢复"; }
+  rm -rf "$_dirmf_dir"
+  _dirmf2_dir="$(mktemp -d)"
+  sed -n '/^backup_rollback()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_dirmf2_dir/fns.sh"
+  if ! DIRMF_DIR="$_dirmf2_dir" bash -c '
+    set -u
+    log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
+    die() { printf "[x] %s\n" "$*" >&2; exit 1; }
+    backup_unit_takeover() { :; }
+    systemctl() { case "$1" in is-enabled) echo disabled;; is-active) echo inactive;; show) echo "";; *) return 0;; esac; }
+    sysctl() { echo testvalue; }
+    crontab() { return 1; }
+    CONFIG_DIR="$DIRMF_DIR/etc/argo-node"; INSTALL_DIR="$DIRMF_DIR/usr/local/argo-node"
+    SUMMARY="$DIRMF_DIR/summary.txt"; CLASH_FILE="$DIRMF_DIR/clash.yaml"
+    ROLLBACK_FILES=("$CONFIG_DIR/config.json" "$CONFIG_DIR")
+    ROLLBACK_SERVICES=(argo-node)
+    TMPDIR_WORK="$(mktemp -d)"; chmod 700 "$TMPDIR_WORK"
+    source "$DIRMF_DIR/fns.sh"
+    backup_rollback
+    mkdir -p "$CONFIG_DIR"; printf "new\n" >"$CONFIG_DIR/config.json"
+    INSTALL_ROLLBACK_ARMED=1 INSTALL_SUCCEEDED=0 INSTALL_ROLLBACK_DONE=0 INSTALL_ERROR_LINE=""
+    trap on_install_exit EXIT
+    die "模拟安装中途失败"
+  ' 2>"$_dirmf2_dir/err.log"; then
+    : # die 非零退出是预期，下面验恢复结果
+  else
+    cat "$_dirmf2_dir/err.log" >&2; rm -rf "$_dirmf2_dir"
+    die "self-test 失败：不存在目录回滚模拟 die 应非零退出"
+  fi
+  [[ ! -e "$_dirmf2_dir/etc/argo-node" ]] \
+    || { cat "$_dirmf2_dir/err.log" >&2; rm -rf "$_dirmf2_dir"; die "self-test 失败：回滚未删除安装新建的空目录"; }
+  rm -rf "$_dirmf2_dir"
+  log "self-test 目录 manifest 回滚通过（已有目录恢复权限/新建空目录删除）"
+  # 行为测试：BBR conf 已被外部删除、只剩备份记录时仍恢复运行参数；
+  # 备份无有效值时失败并保留备份；无备份时 bbr_backup_exists 为假。
+  _bbr_dir="$(mktemp -d)"
+  sed -n '/^BBR_CONF=/,/^do_uninstall()/p' "$0" | sed '$d' >"$_bbr_dir/fns.sh"
+  if ! BBR_TEST_DIR="$_bbr_dir" bash -c '
+    set -u
+    log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
+    die() { printf "[x] %s\n" "$*" >&2; exit 1; }
+    sysctl() { echo "sysctl $*" >>"$BBR_TEST_DIR/calls"; return 0; }
+    CONFIG_DIR="$BBR_TEST_DIR/etc/argo-node"; mkdir -p "$CONFIG_DIR"
+    source "$BBR_TEST_DIR/fns.sh"
+    BBR_CONF="$BBR_TEST_DIR/99-argo-node-bbr.conf"   # conf 不存在（已被外部删除）
+    printf "tcp_congestion_control=cubic\ndefault_qdisc=fq_codel\n" >"$CONFIG_DIR/bbr-prev.txt"
+    bbr_backup_exists || exit 11
+    restore_bbr_prev || exit 12
+    grep -q "net.ipv4.tcp_congestion_control=cubic" "$BBR_TEST_DIR/calls" || exit 13
+    grep -q "net.core.default_qdisc=fq_codel" "$BBR_TEST_DIR/calls" || exit 14
+    [[ ! -f "$CONFIG_DIR/bbr-prev.txt" ]] || exit 15
+    printf "tcp_congestion_control=\ndefault_qdisc=\n" >"$CONFIG_DIR/bbr-prev.txt"
+    if restore_bbr_prev 2>/dev/null; then exit 16; fi
+    [[ -f "$CONFIG_DIR/bbr-prev.txt" ]] || exit 17
+    rm -f "$CONFIG_DIR/bbr-prev.txt"
+    if bbr_backup_exists; then exit 18; fi
+  ' 2>"$_bbr_dir/err.log"; then
+    cat "$_bbr_dir/err.log" >&2; rm -rf "$_bbr_dir"
+    die "self-test 失败：BBR 备份记录判断/恢复行为测试"
+  fi
+  rm -rf "$_bbr_dir"
+  log "self-test BBR 备份判断通过（conf 缺失仍恢复/无效备份保留/无备份跳过）"
   # 快照前不 apt：backup_rollback 调用须在安装流程 apt-get install 之前
   _snap_line="$(grep -n '^backup_rollback$' "$0" | cut -d: -f1)"
   _apt_line="$(grep -n '^apt-get install' "$0" | head -1 | cut -d: -f1)"
@@ -1460,18 +1650,21 @@ do_system_update() {
 BBR_CONF="/etc/sysctl.d/99-argo-node-bbr.conf"
 BBR_MARKER="# ArgoX-nd managed"
 bbr_conf_is_ours() { [[ -f "$BBR_CONF" && "$(head -1 "$BBR_CONF" 2>/dev/null)" == "$BBR_MARKER" ]]; }
+# BBR 关闭/卸载的恢复判断看备份记录，不只看 conf 是否存在：conf 被外部
+# 删除但 bbr-prev.txt 还在时，运行参数仍须按备份恢复。
+bbr_backup_exists() { [[ -f "$CONFIG_DIR/bbr-prev.txt" || -f "$CONFIG_DIR/bbr-conf-orig.txt" ]]; }
 backup_bbr_prev() { # 备份失败返回非零，调用方不得继续覆盖用户原文件
-  mkdir -p /etc/argo-node || return 1
+  mkdir -p "$CONFIG_DIR" || return 1
   # 同名文件无所有权标记 = 用户自己的，先完整备份再覆盖，restore 时还原
-  if [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours && [[ ! -f /etc/argo-node/bbr-conf-orig.txt ]]; then
-    cp -a "$BBR_CONF" /etc/argo-node/bbr-conf-orig.txt || return 1
+  if [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours && [[ ! -f "$CONFIG_DIR/bbr-conf-orig.txt" ]]; then
+    cp -a "$BBR_CONF" "$CONFIG_DIR/bbr-conf-orig.txt" || return 1
     log "检测到用户原有 $BBR_CONF（无脚本标记），已备份，卸载/关闭 BBR 时还原"
   fi
-  if [[ ! -f /etc/argo-node/bbr-prev.txt ]]; then
+  if [[ ! -f "$CONFIG_DIR/bbr-prev.txt" ]]; then
     {
       echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" # 读失败留空，回滚跳过不猜值
       echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-    } >/etc/argo-node/bbr-prev.txt || return 1
+    } >"$CONFIG_DIR/bbr-prev.txt" || return 1
   fi
 }
 write_bbr_conf() {
@@ -1501,18 +1694,22 @@ do_bbr() {
 }
 restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文件并返回非零，不谎报成功
   local _did=0 _fails=()
-  if [[ -f /etc/argo-node/bbr-conf-orig.txt ]]; then
+  if [[ -f "$CONFIG_DIR/bbr-conf-orig.txt" ]]; then
     # 原子恢复：先复制到同目录临时文件并校验，再 mv 替换；失败保留原备份与现文件
     local _bbr_tmp="$BBR_CONF.tmp.$$"
-    if cp -a /etc/argo-node/bbr-conf-orig.txt "$_bbr_tmp" && cmp -s /etc/argo-node/bbr-conf-orig.txt "$_bbr_tmp" && mv -f "$_bbr_tmp" "$BBR_CONF"; then _did=1
+    if cp -a "$CONFIG_DIR/bbr-conf-orig.txt" "$_bbr_tmp" && cmp -s "$CONFIG_DIR/bbr-conf-orig.txt" "$_bbr_tmp" && mv -f "$_bbr_tmp" "$BBR_CONF"; then _did=1
     else rm -f "$_bbr_tmp"; _fails+=("还原用户 BBR 原文件失败: $BBR_CONF"); fi
   elif bbr_conf_is_ours; then
     rm -f "$BBR_CONF" && _did=1 || _fails+=("删脚本 BBR conf 失败: $BBR_CONF")
   fi
-  if [[ -f /etc/argo-node/bbr-prev.txt ]]; then
+  if [[ -f "$CONFIG_DIR/bbr-prev.txt" ]]; then
     local _cc _qd
-    _cc="$(sed -n 's/^tcp_congestion_control=//p' /etc/argo-node/bbr-prev.txt | head -1)"
-    _qd="$(sed -n 's/^default_qdisc=//p' /etc/argo-node/bbr-prev.txt | head -1)"
+    _cc="$(sed -n 's/^tcp_congestion_control=//p' "$CONFIG_DIR/bbr-prev.txt" | head -1)"
+    _qd="$(sed -n 's/^default_qdisc=//p' "$CONFIG_DIR/bbr-prev.txt" | head -1)"
+    # 备份文件在但两项都空 = 无有效记录：不能当恢复成功删掉，保留并告警
+    if [[ -z "$_cc" && -z "$_qd" ]]; then
+      _fails+=("bbr-prev.txt 无有效原始参数（congestion/qdisc 均空），未恢复运行参数")
+    fi
     if [[ -n "$_cc" ]]; then
       sysctl -w "net.ipv4.tcp_congestion_control=$_cc" >/dev/null 2>&1 \
         || _fails+=("恢复 congestion=$_cc 失败")
@@ -1529,11 +1726,11 @@ restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文
   fi
   if (( ${#_fails[@]} > 0 )); then
     local _x; for _x in "${_fails[@]}"; do warn "BBR 恢复失败: $_x"; done
-    warn "BBR 原始备份保留在 /etc/argo-node/bbr-prev.txt 与 bbr-conf-orig.txt，未删除，可修复后重试"
+    warn "BBR 原始备份保留在 $CONFIG_DIR/bbr-prev.txt 与 bbr-conf-orig.txt，未删除，可修复后重试"
     return 1
   fi
   # 全部成功才删备份；无记录/非脚本所有 = 无事可做，也算成功（不误报失败）
-  rm -f /etc/argo-node/bbr-prev.txt /etc/argo-node/bbr-conf-orig.txt
+  rm -f "$CONFIG_DIR/bbr-prev.txt" "$CONFIG_DIR/bbr-conf-orig.txt"
   return 0
 }
 do_uninstall() {
@@ -1611,7 +1808,7 @@ do_uninstall() {
     _keep_backups=1
   fi
   local _bbr_ok=1 _bbr_had=0
-  { bbr_conf_is_ours || [[ -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ]]; } && _bbr_had=1
+  { bbr_conf_is_ours || bbr_backup_exists; } && _bbr_had=1
   restore_bbr_prev || _bbr_ok=0
   rm -rf /usr/local/argo-node
   if [[ "$_keep_backups" == 1 || ( "$_bbr_ok" == 0 && ( -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ) ) ]]; then
@@ -1958,6 +2155,9 @@ ROLLBACK_FILES=(
   /run/systemd/system/multi-user.target.wants/argo-dispatch.service
   /run/systemd/system/multi-user.target.wants/argo-quick-tunnel.service
   /run/systemd/system/multi-user.target.wants/cloudflared.service
+  # 目录本身也入 manifest（排最后：文件先恢复/删除，目录属主/属组/权限最后
+  # 恢复；订阅权限会改 CONFIG_DIR 组与 750，回滚须能还原安装前状态）
+  "$CONFIG_DIR" "$INSTALL_DIR"
 )
 ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
 unit_is_ours() { # $1=unit 路径：只认脚本标记，Description 宽泛匹配会误认用户 unit
@@ -1989,25 +2189,32 @@ backup_rollback() {
   backup_unit_takeover
   mkdir -p "$TMPDIR_WORK/rollback"
   : >"$TMPDIR_WORK/rollback/manifest"
-  local i=0 f mode ftype target
+  local i=0 f mode ftype target owner
   for f in "${ROLLBACK_FILES[@]}"; do
     if [[ -e "$f" || -L "$f" ]]; then
-      cp -a "$f" "$TMPDIR_WORK/rollback/$i"
-      # manifest 显式记录类型：l=符号链接 f=普通文件 d=目录 o=其他。
+      # manifest 显式记录类型：l=符号链接 f=普通文件 d=目录 o=其他，
+      # 第 7 字段记录属主:属组（目录/文件恢复用；符号链接不记防跟随）。
       # 符号链接（如 masked ->/dev/null）只记链接目标、不记权限：
       # stat/chmod 会跟随链接改到目标（如 /dev/null 本身），恢复时必须跳过。
+      # 目录只记元数据不 cp -a 整树（内容由各自文件条目负责；整树复制
+      # 恢复时还会嵌套进同名目录）。
       if [[ -L "$f" ]]; then
-        ftype=l; mode="-"; target="$(readlink "$f")"
-      elif [[ -f "$f" ]]; then
-        ftype=f; mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"; target="-"
+        ftype=l; mode="-"; target="$(readlink "$f")"; owner="-"
+        cp -a "$f" "$TMPDIR_WORK/rollback/$i"
       elif [[ -d "$f" ]]; then
         ftype=d; mode="$(stat -c '%a' "$f" 2>/dev/null || echo 755)"; target="-"
+        owner="$(stat -c '%U:%G' "$f" 2>/dev/null || echo -)"
+      elif [[ -f "$f" ]]; then
+        ftype=f; mode="$(stat -c '%a' "$f" 2>/dev/null || echo 644)"; target="-"
+        owner="$(stat -c '%U:%G' "$f" 2>/dev/null || echo -)"
+        cp -a "$f" "$TMPDIR_WORK/rollback/$i"
       else
-        ftype=o; mode="-"; target="-"
+        ftype=o; mode="-"; target="-"; owner="-"
+        cp -a "$f" "$TMPDIR_WORK/rollback/$i"
       fi
-      printf '%s\t1\t%s\t%s\t%s\t%s\n' "$i" "$ftype" "$mode" "$target" "$f" >>"$TMPDIR_WORK/rollback/manifest"
+      printf '%s\t1\t%s\t%s\t%s\t%s\t%s\n' "$i" "$ftype" "$mode" "$target" "$f" "$owner" >>"$TMPDIR_WORK/rollback/manifest"
     else
-      printf '%s\t0\t-\t-\t-\t%s\n' "$i" "$f" >>"$TMPDIR_WORK/rollback/manifest"
+      printf '%s\t0\t-\t-\t-\t%s\t-\n' "$i" "$f" >>"$TMPDIR_WORK/rollback/manifest"
     fi
     i=$((i+1))
   done
@@ -2050,7 +2257,7 @@ rollback_path_ok() { # 回滚删除/覆盖白名单：manifest 路径被污染�
   local f="$1"
   [[ -n "$f" && "$f" != *".."* ]] || return 1
   case "$f" in
-    "$CONFIG_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
+    "$CONFIG_DIR"|"$INSTALL_DIR"|"$CONFIG_DIR"/*|"$INSTALL_DIR"/*) return 0 ;;
     /etc/systemd/system/argo-node.service|/etc/systemd/system/argo-node-sub.service) return 0 ;;
     /etc/systemd/system/argo-dispatch.service|/etc/systemd/system/argo-quick-tunnel.service) return 0 ;;
     /etc/systemd/system/cloudflared.service|/etc/cloudflared/config.yml) return 0 ;;
@@ -2134,14 +2341,14 @@ restore_external_cf() { # failures via global RB_FAILURES; token 只走 curl 配
 restore_rollback() {
   [[ -f "$TMPDIR_WORK/rollback/manifest" ]] || return 1
   RB_FAILURES=()
-  local i exists ftype mode target f
+  local i exists ftype mode target f owner
   local -a _mf=()
   while IFS=$'\t' read -ra _mf; do
-    # 新格式 6 字段：i/exists/type/mode/target/path；兼容旧 4 字段 i/exists/mode/path
+    # 新格式 7 字段：i/exists/type/mode/target/path/owner；兼容 6 字段与旧 4 字段
     if [[ "${#_mf[@]}" -ge 6 ]]; then
-      i="${_mf[0]}"; exists="${_mf[1]}"; ftype="${_mf[2]}"; mode="${_mf[3]}"; target="${_mf[4]}"; f="${_mf[5]}"
+      i="${_mf[0]}"; exists="${_mf[1]}"; ftype="${_mf[2]}"; mode="${_mf[3]}"; target="${_mf[4]}"; f="${_mf[5]}"; owner="${_mf[6]:-}"
     elif [[ "${#_mf[@]}" == 4 ]]; then
-      i="${_mf[0]}"; exists="${_mf[1]}"; mode="${_mf[2]}"; f="${_mf[3]}"; target="-"
+      i="${_mf[0]}"; exists="${_mf[1]}"; mode="${_mf[2]}"; f="${_mf[3]}"; target="-"; owner="-"
       if [[ -L "$TMPDIR_WORK/rollback/$i" ]]; then
         ftype=l; mode="-"; target="$(readlink "$TMPDIR_WORK/rollback/$i" 2>/dev/null || echo -)"
       elif [[ -d "$TMPDIR_WORK/rollback/$i" ]]; then ftype=d
@@ -2157,8 +2364,23 @@ restore_rollback() {
     fi
     if [[ "$exists" == 1 ]]; then
       # 先确认备份在，再动现文件，避免备份缺失时先删后报
-      if [[ "$ftype" != l && ! -e "$TMPDIR_WORK/rollback/$i" && ! -L "$TMPDIR_WORK/rollback/$i" ]]; then
+      # （目录只记元数据、符号链接按目标重建，两者无备份文件）
+      if [[ "$ftype" != l && "$ftype" != d && ! -e "$TMPDIR_WORK/rollback/$i" && ! -L "$TMPDIR_WORK/rollback/$i" ]]; then
         RB_FAILURES+=("备份文件缺失: $f"); continue
+      fi
+      if [[ "$ftype" == d ]]; then
+        # 目录恢复只还原属主/属组/权限，不动内容（内容由文件条目负责）
+        if [[ -L "$f" || ( -e "$f" && ! -d "$f" ) ]]; then
+          rm -f "$f" || { RB_FAILURES+=("删现文件/链接失败: $f"); continue; }
+        fi
+        mkdir -p "$f" || { RB_FAILURES+=("建目录失败: $f"); continue; }
+        if [[ -n "${owner:-}" && "$owner" != "-" && "$owner" =~ ^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$ ]]; then
+          chown "$owner" "$f" 2>/dev/null || RB_FAILURES+=("目录属主/属组恢复失败: $f ($owner)")
+        fi
+        if [[ "$mode" =~ ^[0-7]+$ ]]; then
+          chmod "$mode" "$f" 2>/dev/null || RB_FAILURES+=("目录权限恢复失败: $f ($mode)")
+        fi
+        continue
       fi
       mkdir -p "$(dirname "$f")" || { RB_FAILURES+=("建目录失败: $(dirname "$f")"); continue; }
       if [[ "$ftype" == l ]]; then
@@ -2179,10 +2401,17 @@ restore_rollback() {
         rm -f "$f" || { RB_FAILURES+=("删现文件/链接失败: $f"); continue; }
       fi
       cp -a "$TMPDIR_WORK/rollback/$i" "$f" || { RB_FAILURES+=("文件恢复失败: $f"); continue; }
-      # chmod 只对普通文件/目录；符号链接与特殊文件一律跳过
-      if [[ ( "$ftype" == f || "$ftype" == d ) && "$mode" =~ ^[0-7]+$ && ! -L "$f" ]]; then
+      if [[ "$ftype" == f && -n "${owner:-}" && "$owner" != "-" && "$owner" =~ ^[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+$ && ! -L "$f" ]]; then
+        chown "$owner" "$f" 2>/dev/null || RB_FAILURES+=("文件属主/属组恢复失败: $f ($owner)")
+      fi
+      # chmod 只对普通文件；符号链接与特殊文件一律跳过（目录在上方分支）
+      if [[ "$ftype" == f && "$mode" =~ ^[0-7]+$ && ! -L "$f" ]]; then
         chmod "$mode" "$f" 2>/dev/null || RB_FAILURES+=("权限恢复失败: $f ($mode)")
       fi
+    elif [[ -d "$f" && ! -L "$f" ]]; then
+      # 安装前不存在的目录：文件条目已先删（目录排 manifest 最后），空了就删；
+      # 仍有保留文件（unit-orig/WARP pending 等有意保留）则保留并明示，不算回滚失败
+      rmdir "$f" 2>/dev/null || warn "回滚保留非空目录（内有保留文件）: $f"
     else
       rm -f "$f" || RB_FAILURES+=("删除本次新文件失败: $f")
     fi
@@ -2370,9 +2599,10 @@ if [[ "$BBR_MODE" == on ]]; then
     warn "BBR 未开启，继续安装节点"
   fi
 else
-  if bbr_conf_is_ours || [[ -f /etc/argo-node/bbr-conf-orig.txt || -f /etc/argo-node/bbr-prev.txt ]]; then
+  # 判断看备份记录不只看 conf：conf 已被外部删除但备份还在也要恢复运行参数
+  if bbr_conf_is_ours || bbr_backup_exists; then
     if restore_bbr_prev; then
-      log "BBR_MODE=off，已移除脚本 BBR 配置并恢复原始参数/用户原文件"
+      log "BBR_MODE=off，已按备份恢复原始参数/用户原文件（脚本 BBR 配置已移除或原本不存在）"
     else
       warn "BBR_MODE=off，但原始参数/原文件恢复未完全成功（备份已保留，见上方）"
     fi
@@ -2870,11 +3100,12 @@ chmod 600 "$CLASH_FILE"
 SUB_V2RAYN_URL=""; SUB_CLASH_URL=""; SUB_SUMMARY=""
 if [[ "$SUB_MODE" == on ]]; then
   ensure_sub_user
+  # 旧订阅文件若是符号链接，先删链接本身再写，绝不写穿到链接目标
+  for _sub_f in "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env"; do
+    [[ -L "$_sub_f" ]] && rm -f "$_sub_f"
+  done
   printf '%s' "$LINKS_BLOCK" | base64 -w0 >"$CONFIG_DIR/sub.txt"
   cp "$CLASH_FILE" "$CONFIG_DIR/clash.yaml"
-  chgrp argo-sub "$CONFIG_DIR" "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
-  chmod 750 "$CONFIG_DIR"
-  chmod 640 "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml"
   build_sub_server_py >"$INSTALL_DIR/sub-server.py"
   chmod 755 "$INSTALL_DIR/sub-server.py"
   umask 077
@@ -2885,8 +3116,7 @@ CLASH_SUB_PATH=$CLASH_SUB_PATH
 SUB_FILE=$CONFIG_DIR/sub.txt
 CLASH_SERVE_FILE=$CONFIG_DIR/clash.yaml
 EOF
-  chgrp argo-sub "$CONFIG_DIR/sub.env"
-  chmod 640 "$CONFIG_DIR/sub.env"
+  apply_sub_perms on || die "订阅文件/目录权限设置失败（argo-sub 组读 750/640）"
   cat >/etc/systemd/system/argo-node-sub.service <<EOF
 [Unit]
 Description=Argo Node Subscription Short Links
@@ -2937,6 +3167,9 @@ else
   else
     warn "argo-node-sub.service 非脚本所有（SUB_MODE=off），不停止/禁用用户服务"
   fi
+  # 完整回收权限再删文件：订阅文件 root:root 600、配置目录 root:root 700，
+  # 不留 argo-sub 组读残留（删文件失败时凭据也不对该组可读）
+  apply_sub_perms off || die "关闭订阅时权限回收失败，拒绝留组读残留"
   rm -f "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env"
 fi
 
