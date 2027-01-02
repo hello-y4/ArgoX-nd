@@ -59,7 +59,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.26"
+SCRIPT_VERSION="0.3.27"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -615,6 +615,19 @@ ensure_sub_user() {
   fi
 }
 
+# CONFIG_DIR/INSTALL_DIR 是符号链接时 fail-closed：mkdir -p、写文件、改权限、
+# 回滚恢复都会跟随链接落到目标目录，manifest 只记链接本身、无法完整备份
+# 目标目录元数据。拒绝继续，要求人工把链接换回真实目录后重跑。
+check_install_dirs_not_symlink() {
+  local _d
+  for _d in "$CONFIG_DIR" "$INSTALL_DIR"; do
+    if [[ -L "$_d" ]]; then
+      warn "目录是符号链接，拒绝继续（不跟随修改目标目录）: $_d -> $(readlink "$_d" 2>/dev/null || echo '?')"
+      return 1
+    fi
+  done
+}
+
 # 订阅文件/目录权限统一收放：on 时 argo-sub 组读（目录 750、文件 640）；
 # off 时完整回收——订阅文件 root:root 600、配置目录 root:root 700，
 # 不能只停服务删 unit 就留组读权限（argo-sub 仍能读节点凭据）。
@@ -635,6 +648,11 @@ apply_sub_perms() { # $1=on|off
       chmod 640 "$_f" || return 1
     done
   elif [[ "$_mode" == off ]]; then
+    # 目录链接检查必须在动任何文件之前：否则 $_files 经链接落到目标目录，
+    # chown/chmod 会跟随改目标文件，查到目录是链接时已经晚了
+    if [[ -L "$CONFIG_DIR" ]]; then
+      warn "配置目录是符号链接，不跟随修改目标权限: $CONFIG_DIR"; return 1
+    fi
     for _f in "${_files[@]}"; do
       if [[ -L "$_f" ]]; then
         rm -f "$_f" || return 1   # 只删链接本身，不动目标文件
@@ -643,9 +661,7 @@ apply_sub_perms() { # $1=on|off
         chmod 600 "$_f" || return 1
       fi
     done
-    if [[ -L "$CONFIG_DIR" ]]; then
-      warn "配置目录是符号链接，不跟随修改目标权限: $CONFIG_DIR"; return 1
-    elif [[ -d "$CONFIG_DIR" ]]; then
+    if [[ -d "$CONFIG_DIR" ]]; then
       chown root:root "$CONFIG_DIR" || return 1
       chmod 700 "$CONFIG_DIR" || return 1
     fi
@@ -971,10 +987,10 @@ fi
 if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   command -v python3 >/dev/null || die "--self-test-scenarios 需要 python3"
   _scen_fail=0; _scen_not_run=0; _scen_timed_out=0
-  # 总预算按最坏耗时重算：6 场景×每场景 12s + 订阅实测 30s + 10s 缓冲，
-  # 旧 90s 小于 6×12+30=102s，慢机器会假失败/未跑完。
-  _scen_case_timeout=12; _scen_sub_timeout=30
-  _scen_budget=$((6 * _scen_case_timeout + _scen_sub_timeout + 10))
+  # 总预算按最坏耗时重算：6 场景×(每场景 12s + timeout -k 2 宽限) +
+  # 订阅实测 (30s + 宽限 2s) + 10s 缓冲；宽限不计入会在慢机器上假失败。
+  _scen_case_timeout=12; _scen_sub_timeout=30; _scen_kill_after=2
+  _scen_budget=$((6 * (_scen_case_timeout + _scen_kill_after) + _scen_sub_timeout + _scen_kill_after + 10))
   _scen_deadline=$((SECONDS + _scen_budget))
   _scen_tmp=""
   _scen_cleanup() { [[ -n "${_scen_tmp:-}" && -d "$_scen_tmp" ]] && rm -rf "$_scen_tmp"; }
@@ -993,7 +1009,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
     _scen_case_tmp="$(mktemp)"
     _start_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
     if command -v setsid >/dev/null && command -v timeout >/dev/null; then
-      ASSUME_YES=1 setsid timeout --signal=TERM --kill-after=2 "$_remain"         bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 &
+      ASSUME_YES=1 setsid timeout --signal=TERM --kill-after="$_scen_kill_after" "$_remain"         bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 &
       _pid=$!
       wait "$_pid" || _rc=$?
       # timeout 只杀主进程时，独立进程组内残留子进程一并清理
@@ -1003,7 +1019,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
         kill -KILL -- "-$_pid" 2>/dev/null || true
       fi
     elif command -v timeout >/dev/null; then
-      ASSUME_YES=1 timeout --signal=TERM --kill-after=2 "$_remain"         bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 || _rc=$?
+      ASSUME_YES=1 timeout --signal=TERM --kill-after="$_scen_kill_after" "$_remain"         bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 || _rc=$?
     else
       ASSUME_YES=1 bash "$0" --dry-run </dev/null >"$_scen_case_tmp" 2>&1 || _rc=$?
     fi
@@ -1050,7 +1066,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   printf 'scen-clash-body' >"$_scen_tmp/clash.yaml"
   _scen_sub_remain=$((_scen_deadline - SECONDS))
   [[ "$_scen_sub_remain" -gt "$_scen_sub_timeout" ]] && _scen_sub_remain="$_scen_sub_timeout"
-  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout --signal=TERM --kill-after=2 "$_scen_sub_remain")
+  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout --signal=TERM --kill-after="$_scen_kill_after" "$_scen_sub_remain")
   _scen_sub_start_ms="$(date +%s%3N 2>/dev/null || echo $((SECONDS * 1000)))"
   _scen_sub_rc=0
   if [[ "$_scen_sub_remain" -le 0 ]]; then
@@ -1326,7 +1342,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   [[ -n "$_warp_if" && -n "$_warp_fi" && "$_err_def" -gt "$_warp_fi" && "$_exit_def" -gt "$_warp_fi" ]] \
     || die "self-test 失败：回滚函数应在 SELF_TEST_WARP 分支外定义（warp $_warp_if-$_warp_fi, err $_err_def）"
   _rb_test_dir="$(mktemp -d)"
-  sed -n '/^on_install_error()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_rb_test_dir/fns.sh"
+  sed -n '/^on_install_error()/,/^check_install_dirs_not_symlink/p' "$0" | sed '$d' >"$_rb_test_dir/fns.sh"
   if RB_MARKER="$_rb_test_dir/marker" RB_FNS="$_rb_test_dir/fns.sh" bash -c '
     set -u
     die() { printf "[x] %s\n" "$*" >&2; exit 1; }
@@ -1349,7 +1365,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   # 以便检测 chmod 跟随），快照后被普通文件覆盖，die 经 EXIT 回滚须恢复链接
   # 且绝不 chmod 链接目标；manifest 类型须为 l，即使 mode 被篡改为 777 也不执行。
   _masked_dir="$(mktemp -d)"
-  sed -n '/^backup_rollback()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_masked_dir/fns.sh"
+  sed -n '/^backup_rollback()/,/^check_install_dirs_not_symlink/p' "$0" | sed '$d' >"$_masked_dir/fns.sh"
   if ! MASKED_DIR="$_masked_dir" bash -c '
     set -u
     log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
@@ -1412,8 +1428,9 @@ if [[ "$SELF_TEST" == 1 ]]; then
   rm -rf "$_masked_dir"
   log "self-test masked unit 完整回滚通过（类型记录/链接重建/不 chmod 目标）"
   _grep_code "apply_sub_perms" || die "self-test 失败：订阅权限统一收放缺失"
+  _grep_code "check_install_dirs_not_symlink" || die "self-test 失败：目录符号链接 fail-closed 缺失"
   _grep_code "bbr_backup_exists" || die "self-test 失败：BBR 关闭应按备份记录判断"
-  _grep_code '_scen_budget=$((6 \* _scen_case_timeout' || die "self-test 失败：场景总预算应按场景数重算"
+  _grep_code '_scen_budget=$((6 \* (_scen_case_timeout + _scen_kill_after)' || die "self-test 失败：场景总预算应含 timeout 宽限"
   _grep_code '"$CONFIG_DIR" "$INSTALL_DIR"' || die "self-test 失败：目录本身应入回滚 manifest"
   # 行为测试：先 on 授予组读、再 off 完整回收（文件 600/目录 700/root:root），
   # 且 off 对符号链接只删链接不改目标。chgrp/chown 打桩记录（自检环境未必
@@ -1451,10 +1468,42 @@ if [[ "$SELF_TEST" == 1 ]]; then
   fi
   rm -rf "$_subperm_dir"
   log "self-test SUB 权限回收通过（on 750/640 -> off 700/600 root:root，链接不写穿）"
+  # 故障注入：CONFIG_DIR/INSTALL_DIR 为符号链接时必须 fail-closed，
+  # 且 apply_sub_perms off 不跟随改目标目录/文件权限与内容。
+  _dirlink_dir="$(mktemp -d)"
+  sed -n '/^check_install_dirs_not_symlink()/,/^}/p' "$0" >"$_dirlink_dir/fns.sh"
+  sed -n '/^apply_sub_perms()/,/^}/p' "$0" >>"$_dirlink_dir/fns.sh"
+  if ! DIRLINK_DIR="$_dirlink_dir" bash -c '
+    set -u
+    warn() { printf "[!] %s\n" "$*" >&2; }
+    mkdir -p "$DIRLINK_DIR/real-config" "$DIRLINK_DIR/real-install"
+    printf "secret\n" >"$DIRLINK_DIR/real-config/sub.txt"; chmod 640 "$DIRLINK_DIR/real-config/sub.txt"
+    chmod 750 "$DIRLINK_DIR/real-config"
+    ln -s "$DIRLINK_DIR/real-config" "$DIRLINK_DIR/config-link"
+    ln -s "$DIRLINK_DIR/real-install" "$DIRLINK_DIR/install-link"
+    CONFIG_DIR="$DIRLINK_DIR/config-link"; INSTALL_DIR="$DIRLINK_DIR/real-install"
+    source "$DIRLINK_DIR/fns.sh"
+    if check_install_dirs_not_symlink 2>/dev/null; then exit 11; fi
+    if apply_sub_perms off 2>/dev/null; then exit 12; fi
+    [[ "$(stat -c %a "$DIRLINK_DIR/real-config")" == 750 ]] || exit 13
+    [[ "$(stat -c %a "$DIRLINK_DIR/real-config/sub.txt")" == 640 ]] || exit 14
+    grep -q "^secret$" "$DIRLINK_DIR/real-config/sub.txt" || exit 15
+    CONFIG_DIR="$DIRLINK_DIR/real-config"; INSTALL_DIR="$DIRLINK_DIR/install-link"
+    if check_install_dirs_not_symlink 2>/dev/null; then exit 16; fi
+    INSTALL_DIR="$DIRLINK_DIR/real-install"
+    check_install_dirs_not_symlink || exit 17
+    CONFIG_DIR="$DIRLINK_DIR/not-exist"
+    check_install_dirs_not_symlink || exit 18
+  ' 2>"$_dirlink_dir/err.log"; then
+    cat "$_dirlink_dir/err.log" >&2; rm -rf "$_dirlink_dir"
+    die "self-test 失败：目录符号链接 fail-closed 故障注入"
+  fi
+  rm -rf "$_dirlink_dir"
+  log "self-test 目录符号链接 fail-closed 通过（拒绝继续/目标权限内容不变）"
   # 行为测试：目录入 manifest——已有目录回滚恢复模式/属主，安装前不存在的
   # 目录回滚后删除（文件条目先删、目录条目最后）。
   _dirmf_dir="$(mktemp -d)"
-  sed -n '/^backup_rollback()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_dirmf_dir/fns.sh"
+  sed -n '/^backup_rollback()/,/^check_install_dirs_not_symlink/p' "$0" | sed '$d' >"$_dirmf_dir/fns.sh"
   if ! DIRMF_DIR="$_dirmf_dir" bash -c '
     set -u
     log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
@@ -1491,7 +1540,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
     || { rm -rf "$_dirmf_dir"; die "self-test 失败：目录回滚时文件未恢复"; }
   rm -rf "$_dirmf_dir"
   _dirmf2_dir="$(mktemp -d)"
-  sed -n '/^backup_rollback()/,/^backup_rollback$/p' "$0" | sed '$d' >"$_dirmf2_dir/fns.sh"
+  sed -n '/^backup_rollback()/,/^check_install_dirs_not_symlink/p' "$0" | sed '$d' >"$_dirmf2_dir/fns.sh"
   if ! DIRMF_DIR="$_dirmf2_dir" bash -c '
     set -u
     log() { :; }; warn() { printf "[!] %s\n" "$*" >&2; }
@@ -1555,6 +1604,14 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _apt_line="$(grep -n '^apt-get install' "$0" | head -1 | cut -d: -f1)"
   [[ -n "$_snap_line" && -n "$_apt_line" && "$_snap_line" -lt "$_apt_line" ]] \
     || die "self-test 失败：回滚快照应在 apt 安装之前"
+  # SUB off 早期回收：主流程第一次 apply_sub_perms off 须在快照之后、apt
+  # 之前（不依赖后续条件），且末尾幂等复查仍在（共两次调用）
+  _suboff_lines="$(grep -n '^  apply_sub_perms off || die' "$0" | cut -d: -f1)"
+  [[ "$(printf '%s\n' "$_suboff_lines" | wc -l)" == 2 ]] \
+    || die "self-test 失败：SUB off 回收应早期+末尾各一次"
+  _suboff_first="$(printf '%s\n' "$_suboff_lines" | head -1)"
+  [[ "$_suboff_first" -gt "$_snap_line" && "$_suboff_first" -lt "$_apt_line" ]] \
+    || die "self-test 失败：SUB off 早期回收应在快照后 apt 前（snap $_snap_line, suboff $_suboff_first, apt $_apt_line）"
   _grep_code "warp-reg-pending" || die "self-test 失败：WARP 中间状态持久化缺失"
   _grep_code "unit-orig" || die "self-test 失败：unit 接管持久备份缺失"
   _grep_code "_dns_query_ok" || die "self-test 失败：DNS 查询失败应停修改"
@@ -1748,6 +1805,10 @@ do_uninstall() {
   local ans=""
   read -r -p "输入 yes 确认删除: " ans || true
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
+  if ! check_install_dirs_not_symlink; then
+    warn "卸载中止：先人工处理上面的目录符号链接（换回真实目录）再卸载，避免误删链接目标内容"
+    return 1
+  fi
   local svc _keep_backups=0
   _unit_restore_state() { # $1=svc：按 unit-orig 状态记录恢复 enabled/active；失败返回非零保留备份
     local _svc="$1" _st="/etc/argo-node/unit-orig/$1.state" _en _ac _rc=0
@@ -2532,12 +2593,21 @@ on_install_exit() {
   if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "${TMPDIR_WORK:-}" ]]; then rm -rf "$TMPDIR_WORK"; fi
   exit "$_rc"
 }
+check_install_dirs_not_symlink || die "配置/安装目录是符号链接，已拒绝安装（人工换回真实目录后重跑）"
 backup_rollback
 INSTALL_ROLLBACK_ARMED=1
 trap 'INSTALL_ERROR_LINE=$LINENO' ERR
 trap on_install_exit EXIT
 trap 'warn "收到 SIGINT，停止安装"; exit 130' INT
 trap 'warn "收到 SIGTERM，停止安装"; exit 143' TERM
+
+# SUB_MODE=off 权限回收不依赖任何后续条件（隧道/节点模式、下载、证书等
+# 都无关）：快照武装后立即回收旧订阅安装留下的组读权限，不等装到末尾
+# 才处理；中途失败时回滚恢复安装前状态，与旧订阅服务状态保持一致。
+# 末尾的 apply_sub_perms off 保留作幂等复查。
+if [[ "$SUB_MODE" == off ]]; then
+  apply_sub_perms off || die "关闭订阅时权限回收失败，拒绝留组读残留"
+fi
 
 # 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留（快照之后，失败可恢复启用状态）
 # 脚本自己的旧 unit/env 一并删（token 不留残留文件），非脚本所有的只停不停删
