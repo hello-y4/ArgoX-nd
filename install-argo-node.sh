@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.20"
+SCRIPT_VERSION="0.3.21"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -75,6 +75,17 @@ done
 log()  { printf '\033[1;32m[+]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[!]\033[0m %s\n' "$*" >&2; }
 die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
+valid_domain() { # 逐 label 校验：不以连字符开头/结尾、单 label 1-63、总长<=253、TLD 纯字母>=2
+  local d="$1" label
+  [[ -n "$d" && ${#d} -le 253 && "$d" == *.* && "$d" != .* && "$d" != *. && "$d" != *".."* ]] || return 1
+  local -a labels=()
+  IFS='.' read -ra labels <<<"$d"
+  (( ${#labels[@]} >= 2 )) || return 1
+  for label in "${labels[@]}"; do
+    [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
+  done
+  [[ "${labels[-1]}" =~ ^[A-Za-z]{2,}$ ]]
+}
 # EXIT 统一回滚状态：die/ERR/INT/TERM 都经 EXIT；成功或正常取消不回滚，防重复
 INSTALL_ROLLBACK_ARMED=0
 INSTALL_SUCCEEDED=0
@@ -827,7 +838,7 @@ register_warp_masque() { # 成功时写 $TMPDIR_WORK/warp-reg.json 并返回 0
         --rawfile priv "$TMPDIR_WORK/masque-key.pem" \
         '{id:$id, token:$token, privateKey:$priv}' >"$pending.tmp" ) \
       && chmod 600 "$pending.tmp" && mv "$pending.tmp" "$pending" \
-      || { warn "WARP 中间状态保存失败，enroll 失败后将无法复用本次注册"; rm -f "$pending.tmp"; }
+      || { warn "WARP 中间状态保存失败，停止 enroll，避免产生无法复用的远端注册"; rm -f "$pending.tmp"; return 1; }
   fi
   fi
   local pub_der_b64
@@ -925,7 +936,7 @@ if [[ "$SELF_TEST_SCENARIOS" == 1 ]]; then
   build_sub_server_py >"$_scen_tmp/sub-server.py"
   printf 'scen-sub-body' >"$_scen_tmp/sub.txt"
   printf 'scen-clash-body' >"$_scen_tmp/clash.yaml"
-  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout 12)
+  _scen_timeout=(); command -v timeout >/dev/null && _scen_timeout=(timeout 30)
   if "${_scen_timeout[@]}" python3 - "$_scen_tmp" <<'PYEOF'
 import os, socket, subprocess, sys, time, urllib.request, urllib.error
 tmp = sys.argv[1]
@@ -934,9 +945,13 @@ env = dict(os.environ, SUB_PORT=str(port), SUB_PATH="subscen",
            CLASH_SUB_PATH="subscen-clash",
            SUB_FILE=tmp + "/sub.txt", CLASH_SERVE_FILE=tmp + "/clash.yaml")
 proc = subprocess.Popen([sys.executable, tmp + "/sub-server.py"], env=env)
+deadline = time.monotonic() + 25  # 整个订阅实测总超时，429 循环不无限拖
 def code(path):
+    remain = deadline - time.monotonic()
+    if remain <= 0:
+        raise TimeoutError("scenario sub test total timeout")
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=min(5, remain)) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -1197,6 +1212,13 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _grep_code "warp-reg-pending" || die "self-test 失败：WARP 中间状态持久化缺失"
   _grep_code "unit-orig" || die "self-test 失败：unit 接管持久备份缺失"
   _grep_code "_dns_query_ok" || die "self-test 失败：DNS 查询失败应停修改"
+  _grep_code "valid_domain" || die "self-test 失败：域名 label 校验缺失"
+  _grep_code "argo-node-rollback" || die "self-test 失败：回滚失败应保留快照目录"
+  _grep_code "_keep_backups" || die "self-test 失败：卸载恢复失败应保留备份"
+  _grep_code "unit-orig/\$svc.state" || _grep_code 'unit-orig/$svc.state' || die "self-test 失败：unit 原服务状态记录缺失"
+  _grep_code "DNS 复查未确认" || die "self-test 失败：DNS 完成复查缺失"
+  _grep_code "停止 enroll" || die "self-test 失败：WARP pending 保存失败应停 enroll"
+  _grep_code "total timeout" || die "self-test 失败：场景 429 应有总超时"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1304,8 +1326,10 @@ do_bbr() {
 restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文件并返回非零，不谎报成功
   local _did=0 _fails=()
   if [[ -f /etc/argo-node/bbr-conf-orig.txt ]]; then
-    if cp -a /etc/argo-node/bbr-conf-orig.txt "$BBR_CONF"; then _did=1
-    else _fails+=("还原用户 BBR 原文件失败: $BBR_CONF"); fi
+    # 原子恢复：先复制到同目录临时文件并校验，再 mv 替换；失败保留原备份与现文件
+    local _bbr_tmp="$BBR_CONF.tmp.$$"
+    if cp -a /etc/argo-node/bbr-conf-orig.txt "$_bbr_tmp" && cmp -s /etc/argo-node/bbr-conf-orig.txt "$_bbr_tmp" && mv -f "$_bbr_tmp" "$BBR_CONF"; then _did=1
+    else rm -f "$_bbr_tmp"; _fails+=("还原用户 BBR 原文件失败: $BBR_CONF"); fi
   elif bbr_conf_is_ours; then
     rm -f "$BBR_CONF" && _did=1 || _fails+=("删脚本 BBR conf 失败: $BBR_CONF")
   fi
@@ -1351,33 +1375,62 @@ do_uninstall() {
   local ans=""
   read -r -p "输入 yes 确认删除: " ans || true
   [[ "$ans" == yes ]] || { echo "已取消"; return; }
-  local svc
-  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel; do
-    systemctl disable --now "$svc" >/dev/null 2>&1 || true
-    rm -f "/etc/systemd/system/$svc.service"
-    # 安装前接管的用户同名 unit：卸载时还原持久备份
-    if [[ -f "/etc/argo-node/unit-orig/$svc.service" ]]; then
-      cp -a "/etc/argo-node/unit-orig/$svc.service" "/etc/systemd/system/$svc.service" \
-        && echo "已还原安装前原有 $svc.service" \
-        || echo "警告：还原原有 $svc.service 失败，备份在 /etc/argo-node/unit-orig/"
+  local svc _keep_backups=0
+  _unit_restore_state() { # $1=svc：按 unit-orig 状态记录恢复 enabled/active；失败返回非零保留备份
+    local _svc="$1" _st="/etc/argo-node/unit-orig/$1.state" _en _ac _rc=0
+    [[ -f "$_st" ]] || { echo "警告：无 $_svc 原服务状态记录（旧版备份），只恢复 unit 文件"; return 0; }
+    _en="$(sed -n 's/^enabled=//p' "$_st" | head -1)"
+    _ac="$(sed -n 's/^active=//p' "$_st" | head -1)"
+    case "$_en" in
+      enabled) systemctl enable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      enabled-runtime) systemctl enable --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      disabled) systemctl disable "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      masked) systemctl mask "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      masked-runtime) systemctl mask --runtime "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      linked|linked-runtime|static|indirect) : ;; # 链接/静态状态随 unit 文件恢复，不强行改
+      *) echo "警告：$_svc 原 enabled 状态 $_en 无法精确恢复"; _rc=1 ;;
+    esac
+    case "$_ac" in
+      active) systemctl start "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      inactive) systemctl stop "$_svc" >/dev/null 2>&1 || _rc=1 ;;
+      *) echo "警告：$_svc 原 active 状态 $_ac 无法精确恢复"; _rc=1 ;;
+    esac
+    return $_rc
+  }
+  _uninstall_one_unit() { # $1=svc：只删带标记的脚本 unit；有原备份则还原文件+状态，失败保留备份
+    local _svc="$1" _f="/etc/systemd/system/$1.service"
+    if [[ -f "/etc/argo-node/unit-orig/$_svc.service" ]]; then
+      systemctl disable --now "$_svc" >/dev/null 2>&1 || true
+      if cp -a "/etc/argo-node/unit-orig/$_svc.service" "$_f"; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        if _unit_restore_state "$_svc"; then
+          echo "已还原安装前原有 $_svc.service 及服务状态"
+        else
+          echo "警告：$_svc 原服务状态恢复失败，备份保留在 /etc/argo-node/unit-orig/"; _keep_backups=1
+        fi
+      else
+        echo "警告：还原原有 $_svc.service 失败，备份保留在 /etc/argo-node/unit-orig/"; _keep_backups=1
+      fi
+    elif [[ -f "$_f" ]] && grep -q '^# ArgoX-nd managed$' "$_f"; then
+      systemctl disable --now "$_svc" >/dev/null 2>&1 || true
+      rm -f "$_f"
+    elif [[ -f "$_f" ]]; then
+      echo "保留非脚本所有的 $_svc.service（无标记且无接管备份，不删除不停用）"
     fi
+  }
+  for svc in argo-node argo-node-sub argo-dispatch argo-quick-tunnel; do
+    _uninstall_one_unit "$svc"
   done
   if [[ "$reused" == 0 ]]; then
-    systemctl disable --now cloudflared >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/cloudflared.service
-    if [[ -f /etc/argo-node/unit-orig/cloudflared.service ]]; then
-      cp -a /etc/argo-node/unit-orig/cloudflared.service /etc/systemd/system/cloudflared.service \
-        && echo "已还原安装前原有 cloudflared.service" \
-        || echo "警告：还原原有 cloudflared.service 失败，备份在 /etc/argo-node/unit-orig/"
-    fi
+    _uninstall_one_unit cloudflared
   fi
   systemctl daemon-reload
   local _bbr_ok=1
   restore_bbr_prev || _bbr_ok=0
   rm -rf /usr/local/argo-node
-  if [[ "$_bbr_ok" == 0 && ( -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ) ]]; then
-    echo "警告：BBR 恢复未成功，保留 /etc/argo-node 下 BBR 备份文件，其余配置已删"
-    find /etc/argo-node -mindepth 1 -maxdepth 1 ! -name 'bbr-prev.txt' ! -name 'bbr-conf-orig.txt' -exec rm -rf {} + 2>/dev/null || true
+  if [[ "$_keep_backups" == 1 || ( "$_bbr_ok" == 0 && ( -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ) ) ]]; then
+    echo "警告：有恢复未成功，保留 /etc/argo-node 下恢复备份（unit-orig/ 与 BBR 备份），其余配置已删；修复后可手动恢复再删该目录"
+    find /etc/argo-node -mindepth 1 -maxdepth 1 ! -name 'unit-orig' ! -name 'bbr-prev.txt' ! -name 'bbr-conf-orig.txt' -exec rm -rf {} + 2>/dev/null || true
   else
     [[ "$_bbr_ok" == 0 ]] && echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
     rm -rf /etc/argo-node
@@ -1430,8 +1483,8 @@ if [[ "$TUNNEL_MODE" == fixed ]]; then
   fi
   prompt DOMAIN "节点域名（如 node.example.com）" ""
   DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN%/}"
-  [[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ && "$DOMAIN" != *".."* ]] \
-    || die "域名格式不对: $DOMAIN（填 Tunnel 公共主机名，如 node.example.com）"
+  valid_domain "$DOMAIN" \
+    || die "域名格式不对: $DOMAIN（填 Tunnel 公共主机名，如 node.example.com；每段不以连字符开头/结尾）"
   prompt_secret CF_API_TOKEN "Cloudflare API token（Zone Read + DNS Edit + Tunnel Edit，全自动${EXISTING_TUNNEL_ID:+合并路由进已有 Tunnel}${EXISTING_TUNNEL_ID:-建 Tunnel/路由/DNS}）"
   if [[ -n "${CF_API_TOKEN:-}" ]]; then
     if [[ "$DRY_RUN" == 1 ]]; then
@@ -1711,10 +1764,8 @@ ROLLBACK_FILES=(
   /run/systemd/system/multi-user.target.wants/cloudflared.service
 )
 ROLLBACK_SERVICES=(argo-node argo-node-sub argo-dispatch argo-quick-tunnel cloudflared)
-unit_is_ours() { # $1=unit 路径：带脚本标记或已知 Description 才算脚本所有
-  [[ -f "$1" ]] || return 1
-  grep -q '^# ArgoX-nd managed$' "$1" && return 0
-  grep -qE '^Description=(Argo Node|Argo Quick Tunnel|Cloudflare Tunnel \(ArgoX-nd\))' "$1"
+unit_is_ours() { # $1=unit 路径：只认脚本标记，Description 宽泛匹配会误认用户 unit
+  [[ -f "$1" ]] && grep -q '^# ArgoX-nd managed$' "$1"
 }
 backup_unit_takeover() { # 安装前同名非脚本 unit 持久备份，卸载时还原；已有备份不覆盖
   local svc f
@@ -1723,9 +1774,13 @@ backup_unit_takeover() { # 安装前同名非脚本 unit 持久备份，卸载�
     [[ -f "$f" ]] || continue
     unit_is_ours "$f" && continue
     [[ -f "$CONFIG_DIR/unit-orig/$svc.service" ]] && continue
-    mkdir -p "$CONFIG_DIR/unit-orig"
+    mkdir -p "$CONFIG_DIR/unit-orig"; chmod 700 "$CONFIG_DIR/unit-orig"
     if cp -a "$f" "$CONFIG_DIR/unit-orig/$svc.service"; then
-      log "检测到安装前原有 $svc.service（非脚本所有），已持久备份，卸载时还原"
+      # 一并记录原 enabled/active，卸载恢复文件后恢复原服务状态
+      { echo "enabled=$(systemctl is-enabled "$svc" 2>/dev/null || echo not-found)"
+        echo "active=$(systemctl is-active "$svc" 2>/dev/null || echo inactive)"
+      } >"$CONFIG_DIR/unit-orig/$svc.state" || die "记录原有 $svc 服务状态失败，拒绝覆盖用户 unit"
+      log "检测到安装前原有 $svc.service（非脚本所有），已持久备份文件与服务状态，卸载时还原"
     else
       die "备份原有 $svc.service 失败，拒绝覆盖用户 unit"
     fi
@@ -1951,14 +2006,15 @@ restore_rollback() {
   fi
   return 0
 }
-on_install_error() { # $1=退出码
+on_install_error() { # $1=退出码；回滚失败返回非零，调用方保留快照
   warn "安装异常退出（退出码 ${1:-1}${INSTALL_ERROR_LINE:+，出错行 $INSTALL_ERROR_LINE}），开始回滚"
   if restore_rollback; then
     warn "已回滚完整状态快照（文件/权限/服务/BBR 运行参数/外部记录）"
-  else
-    warn "回滚有失败项（见上方清单），请按清单手动处理"
+    warn "修复后直接重跑即可"
+    return 0
   fi
-  warn "修复后直接重跑即可"
+  warn "回滚有失败项（见上方清单），快照将保留供人工二次恢复"
+  return 1
 }
 on_install_exit() {
   local _rc=$?
@@ -1967,7 +2023,19 @@ on_install_exit() {
   if [[ "${INSTALL_ROLLBACK_ARMED:-0}" == 1 && "${INSTALL_SUCCEEDED:-0}" != 1 \
         && "${INSTALL_ROLLBACK_DONE:-0}" != 1 && "$_rc" != 0 ]]; then
     INSTALL_ROLLBACK_DONE=1
-    on_install_error "$_rc"
+    if ! on_install_error "$_rc"; then
+      # 回滚失败保留快照：移到 /root 下 700 目录并打印路径，不随临时目录删除
+      local _keep=""
+      _keep="$(mktemp -d /root/argo-node-rollback.XXXXXX 2>/dev/null || true)"
+      if [[ -n "$_keep" && -d "$TMPDIR_WORK/rollback" ]] && mv "$TMPDIR_WORK/rollback" "$_keep/" 2>/dev/null; then
+        chmod 700 "$_keep" "$_keep/rollback" 2>/dev/null || true
+        warn "回滚快照保留在 $_keep/rollback（权限 700），人工恢复后自行删除"
+      elif [[ -d "${TMPDIR_WORK:-}" ]]; then
+        chmod 700 "$TMPDIR_WORK" 2>/dev/null || true
+        warn "回滚快照保留在 $TMPDIR_WORK/rollback（权限 700），人工恢复后自行删除"
+        TMPDIR_WORK=""  # 下方清理跳过
+      fi
+    fi
   fi
   CF_API_TOKEN=""; TUNNEL_TOKEN=""
   if [[ "${TMPDIR_WORK:-}" == /tmp/tmp.* && -d "${TMPDIR_WORK:-}" ]]; then rm -rf "$TMPDIR_WORK"; fi
@@ -2115,6 +2183,7 @@ install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
 cat >/etc/systemd/system/argo-node.service <<EOF
 [Unit]
 Description=Argo Node (VLESS+WS / VLESS+XHTTP via Cloudflare Tunnel)
+# ArgoX-nd managed
 # ArgoX-nd managed
 After=network.target nss-lookup.target
 
@@ -2268,19 +2337,38 @@ if [[ "$TUNNEL_MODE" == fixed && "$CF_AUTO" == 1 ]]; then
     if [[ "$_dns_query_ok" != 1 ]]; then
       _dns_ok=0
     elif [[ -n "$_eid" ]]; then
+      # PUT 失败停止安装（触发回滚恢复原记录），不带病继续
       cf_api PUT "/zones/$CF_ZONE_ID/dns_records/$_eid" "$TMPDIR_WORK/cname.json" \
-        2>/dev/null | jq -e '.success == true' >/dev/null 2>&1 && _dns_ok=1
+        2>/dev/null | jq -e '.success == true' >/dev/null 2>&1 \
+        || die "DNS CNAME 更新失败，已停止安装并回滚（原记录已快照）"
+      _dns_ok=1
     else
       _dns_new="$(cf_api POST "/zones/$CF_ZONE_ID/dns_records" "$TMPDIR_WORK/cname.json" 2>/dev/null || true)"
       if jq -e '.success == true' <<<"$_dns_new" >/dev/null 2>&1; then
         _new_id="$(jq -r '.result.id // empty' <<<"$_dns_new")"
-        if [[ -n "$_new_id" ]] && printf '%s\n' "$_new_id" >"$TMPDIR_WORK/rollback/external-dns-created-id"; then
-          _dns_ok=1
-        else
-          warn "DNS 记录已创建但 ID 保存失败，回滚可能找不到该记录，请面板核对 $DOMAIN"
-          _dns_ok=0
-        fi
+      else
+        # POST 失败/超时可能服务端已创建：重查确认，不假定不存在
+        warn "DNS CNAME 创建未确认成功，重新查询确认远端状态"
+        _dns_re="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null || true)"
+        jq -e '.success == true and (.result | type == "array")' <<<"$_dns_re" >/dev/null 2>&1 \
+          || die "DNS 创建失败且重查也失败，远端状态不确定，已停止安装；请面板核对 $DOMAIN 是否已建记录"
+        _new_id="$(jq -r --arg t "$TUNNEL_ID.cfargotunnel.com" '[.result[]? | select(.content == $t)][0].id // empty' <<<"$_dns_re")"
+        [[ -n "$_new_id" ]] || die "DNS CNAME 创建失败（重查确认未创建），已停止安装并回滚"
+        log "重查确认 DNS 记录实际已创建（POST 响应丢失），继续并记录 ID 供回滚"
       fi
+      if [[ -n "$_new_id" ]] && printf '%s\n' "$_new_id" >"$TMPDIR_WORK/rollback/external-dns-created-id"; then
+        _dns_ok=1
+      else
+        die "DNS 记录已创建但 ID 保存失败，已停止安装；请面板核对 $DOMAIN"
+      fi
+    fi
+    if [[ "$_dns_ok" == 1 ]]; then
+      # 完成复查：记录确实指向预期 Tunnel
+      _dns_verify="$(cf_api GET "/zones/$CF_ZONE_ID/dns_records?name=$DOMAIN" 2>/dev/null || true)"
+      jq -e --arg t "$TUNNEL_ID.cfargotunnel.com" \
+        '.success == true and ([.result[]? | select(.content == $t)] | length > 0)' \
+        <<<"$_dns_verify" >/dev/null 2>&1 \
+        || die "DNS 复查未确认 $DOMAIN 指向 $TUNNEL_ID.cfargotunnel.com，已停止安装并回滚"
     fi
     if [[ "$_dns_ok" == 1 ]]; then
       log "CNAME 已写：$DOMAIN -> $TUNNEL_ID.cfargotunnel.com（橙云）"
@@ -2312,6 +2400,7 @@ DISPATCH_ENV_EOF
 [Unit]
 Description=Argo Node Path Dispatcher (quick tunnel)
 # ArgoX-nd managed
+# ArgoX-nd managed
 After=network.target
 
 [Service]
@@ -2336,6 +2425,7 @@ DISPATCH_SVC_EOF
   cat >/etc/systemd/system/argo-quick-tunnel.service <<QUICK_SVC_EOF
 [Unit]
 Description=Argo Quick Tunnel (trycloudflare)
+# ArgoX-nd managed
 # ArgoX-nd managed
 After=network.target argo-dispatch.service
 
@@ -2384,6 +2474,7 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   cat >/etc/systemd/system/cloudflared.service <<CF_SVC_EOF
 [Unit]
 Description=Cloudflare Tunnel (ArgoX-nd)
+# ArgoX-nd managed
 # ArgoX-nd managed
 After=network.target
 
@@ -2514,8 +2605,13 @@ Clash 短链:  $SUB_CLASH_URL
 "
   log "订阅短链已开启并自测通过（本地 $SUB_PORT，经 Tunnel 暴露）"
 else
-  systemctl stop argo-node-sub >/dev/null 2>&1 || true
-  systemctl disable argo-node-sub >/dev/null 2>&1 || true
+  # 只停脚本自己的 sub unit；同名用户 unit（已备份待卸载还原）不动
+  if [[ ! -f /etc/systemd/system/argo-node-sub.service ]] || grep -q '^# ArgoX-nd managed$' /etc/systemd/system/argo-node-sub.service; then
+    systemctl stop argo-node-sub >/dev/null 2>&1 || true
+    systemctl disable argo-node-sub >/dev/null 2>&1 || true
+  else
+    warn "argo-node-sub.service 非脚本所有（SUB_MODE=off），不停止/禁用用户服务"
+  fi
   rm -f "$CONFIG_DIR/sub.txt" "$CONFIG_DIR/clash.yaml" "$CONFIG_DIR/sub.env"
 fi
 
