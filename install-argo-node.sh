@@ -53,7 +53,7 @@
 # =============================================================================
 set -Eeuo pipefail
 
-SCRIPT_VERSION="0.3.21"
+SCRIPT_VERSION="0.3.22"
 DRY_RUN=0
 SELF_TEST=0
 SELF_TEST_WARP=0
@@ -613,25 +613,41 @@ ensure_sub_user() {
 build_sub_server_py() {
   cat <<'PYEOF'
 import os, threading, time
-from collections import defaultdict, deque
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 5 * 1024 * 1024
 SEM = threading.BoundedSemaphore(32)
-RATE = defaultdict(deque)
+RATE = {}
 RATE_LOCK = threading.Lock()
 
 MAX_RATE_IPS = 4096
+_cleanup_keys = None  # 增量清理游标：每请求至多扫一小批，不持锁遍历整字典
+def _rate_cleanup(now, budget=32):
+    global _cleanup_keys
+    if len(RATE) <= 1024:
+        _cleanup_keys = None
+        return
+    if _cleanup_keys is None:
+        _cleanup_keys = iter(list(RATE.keys()))  # 快照键表，删除时不扰动迭代
+    for _ in range(budget):
+        try:
+            k = next(_cleanup_keys)
+        except StopIteration:
+            _cleanup_keys = None
+            break
+        v = RATE.get(k)
+        if v is not None and (not v or v[-1] < now - 60):
+            del RATE[k]
 def rate_ok(ip):
     now = time.monotonic()
     with RATE_LOCK:
-        # 集中清理过期 IP 记录，防 _hits 无限增长；上限 4096，清理后仍超限拒绝新 IP
-        if len(RATE) > 1024:
-            for k in [k for k, v in RATE.items() if not v or v[-1] < now - 60]:
-                del RATE[k]
+        # 增量清理过期 IP 记录，防无限增长；上限 4096，清理后仍超限拒绝新 IP。
+        # 满额时多扫一批（仍有界），避免过期记录未清就误拒新 IP。
+        _rate_cleanup(now, budget=256 if len(RATE) >= MAX_RATE_IPS else 32)
         if ip not in RATE and len(RATE) >= MAX_RATE_IPS:
             return False
-        q = RATE[ip]
+        q = RATE.setdefault(ip, deque())
         while q and q[0] < now - 60:
             q.popleft()
         if len(q) >= 60:
@@ -787,13 +803,26 @@ def handle(client):
         except OSError:
             pass
 
+SEM = threading.BoundedSemaphore(128)  # 连接上限：慢连接不无限 spawn 线程
+def handle_bounded(client):
+    try:
+        handle(client)
+    finally:
+        SEM.release()
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(("127.0.0.1", PORT))
 server.listen(128)
 while True:
     conn, _ = server.accept()
-    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+    if not SEM.acquire(blocking=False):
+        conn.close()
+        continue
+    try:
+        threading.Thread(target=handle_bounded, args=(conn,), daemon=True).start()
+    except RuntimeError:
+        SEM.release()
+        conn.close()
 DISPATCH_EOF
 }
 
@@ -1155,7 +1184,7 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _grep_code "timeout = 10" || die "self-test 失败：订阅 socket 超时缺失"
   _grep_code "BoundedServer" || die "self-test 失败：订阅线程应受信号量约束"
   _grep_code "MAX_RATE_IPS = 4096" || die "self-test 失败：订阅限流应有 IP 上限"
-  _grep_code "len(RATE) > 1024" || die "self-test 失败：订阅限速记录应清理"
+  _grep_code "len(RATE) <= 1024" || die "self-test 失败：订阅限速记录应清理"
   _grep_code "--connect-timeout" || die "self-test 失败：下载连接超时缺失"
   _grep_code "--retry-max-time" || die "self-test 失败：下载重试总超时缺失"
   _grep_code "SELF_TEST_LIFECYCLE" || die "self-test 失败：生命周期测试缺失"
@@ -1219,6 +1248,10 @@ if [[ "$SELF_TEST" == 1 ]]; then
   _grep_code "DNS 复查未确认" || die "self-test 失败：DNS 完成复查缺失"
   _grep_code "停止 enroll" || die "self-test 失败：WARP pending 保存失败应停 enroll"
   _grep_code "total timeout" || die "self-test 失败：场景 429 应有总超时"
+  _grep_code "_rate_cleanup" || die "self-test 失败：订阅限流应增量清理"
+  _grep_code "BoundedSemaphore(128)" || die "self-test 失败：分流代理应有连接上限"
+  _grep_code "卸载未完全成功" || die "self-test 失败：卸载失败不应谎报完成"
+  _grep_code "_remove_own_unit" || die "self-test 失败：模式切换应清脚本旧 unit"
   bash -n "$0"
   log "self-test 通过：Xray 配置、路由、Geodata、warp-masque 出站、订阅链接、Clash 配置、订阅短链服务、语法均正常"
   exit 0
@@ -1285,18 +1318,18 @@ do_system_update() {
 BBR_CONF="/etc/sysctl.d/99-argo-node-bbr.conf"
 BBR_MARKER="# ArgoX-nd managed"
 bbr_conf_is_ours() { [[ -f "$BBR_CONF" && "$(head -1 "$BBR_CONF" 2>/dev/null)" == "$BBR_MARKER" ]]; }
-backup_bbr_prev() {
-  mkdir -p /etc/argo-node
+backup_bbr_prev() { # 备份失败返回非零，调用方不得继续覆盖用户原文件
+  mkdir -p /etc/argo-node || return 1
   # 同名文件无所有权标记 = 用户自己的，先完整备份再覆盖，restore 时还原
   if [[ -f "$BBR_CONF" ]] && ! bbr_conf_is_ours && [[ ! -f /etc/argo-node/bbr-conf-orig.txt ]]; then
-    cp -a "$BBR_CONF" /etc/argo-node/bbr-conf-orig.txt
+    cp -a "$BBR_CONF" /etc/argo-node/bbr-conf-orig.txt || return 1
     log "检测到用户原有 $BBR_CONF（无脚本标记），已备份，卸载/关闭 BBR 时还原"
   fi
   if [[ ! -f /etc/argo-node/bbr-prev.txt ]]; then
     {
       echo "tcp_congestion_control=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)" # 读失败留空，回滚跳过不猜值
       echo "default_qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || true)"
-    } >/etc/argo-node/bbr-prev.txt
+    } >/etc/argo-node/bbr-prev.txt || return 1
   fi
 }
 write_bbr_conf() {
@@ -1307,13 +1340,14 @@ write_bbr_conf() {
     warn "读不到 BBR 原始运行参数（congestion/qdisc），跳过写入 BBR，避免改后无法可靠恢复"
     return 1
   fi
-  backup_bbr_prev
-  cat >"$BBR_CONF" <<SYSCTL_EOF
+  backup_bbr_prev || { warn "BBR 原始状态备份失败，跳过写入 BBR，不覆盖用户原文件"; return 1; }
+  cat >"$BBR_CONF" <<SYSCTL_EOF || { warn "BBR 配置写入失败"; restore_bbr_prev >/dev/null 2>&1 || true; return 1; }
 $BBR_MARKER
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 SYSCTL_EOF
-  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || { warn "BBR 配置已写但 sysctl 应用失败"; return 1; }
+  # 应用失败就撤掉刚写的 conf（还原原文件/参数），不留重启后才生效的半成品
+  sysctl -p "$BBR_CONF" >/dev/null 2>&1 || { warn "BBR sysctl 应用失败，已撤回 BBR 配置"; restore_bbr_prev || warn "撤回 BBR 配置未完全成功，备份已保留"; return 1; }
 }
 do_bbr() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
@@ -1356,9 +1390,9 @@ restore_bbr_prev() { # 还原 orig/原始参数；任一步失败保留备份文
     warn "BBR 原始备份保留在 /etc/argo-node/bbr-prev.txt 与 bbr-conf-orig.txt，未删除，可修复后重试"
     return 1
   fi
-  # 全部成功才删备份
+  # 全部成功才删备份；无记录/非脚本所有 = 无事可做，也算成功（不误报失败）
   rm -f /etc/argo-node/bbr-prev.txt /etc/argo-node/bbr-conf-orig.txt
-  [[ "$_did" == 1 ]]
+  return 0
 }
 do_uninstall() {
   [[ $EUID -eq 0 ]] || die "请用 root 运行：sudo bash $0"
@@ -1424,19 +1458,35 @@ do_uninstall() {
   if [[ "$reused" == 0 ]]; then
     _uninstall_one_unit cloudflared
   fi
-  systemctl daemon-reload
-  local _bbr_ok=1
+  systemctl daemon-reload >/dev/null 2>&1 || { echo "警告：systemctl daemon-reload 失败"; _keep_backups=1; }
+  # 复用 Tunnel 时 cloudflared 原 unit 备份若存在（旧安装接管过）不能随目录删掉
+  if [[ "$reused" == 1 && -f /etc/argo-node/unit-orig/cloudflared.service ]]; then
+    echo "警告：保留 cloudflared 原 unit 备份（复用模式未还原）"
+    _keep_backups=1
+  fi
+  local _bbr_ok=1 _bbr_had=0
+  { bbr_conf_is_ours || [[ -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ]]; } && _bbr_had=1
   restore_bbr_prev || _bbr_ok=0
   rm -rf /usr/local/argo-node
   if [[ "$_keep_backups" == 1 || ( "$_bbr_ok" == 0 && ( -f /etc/argo-node/bbr-prev.txt || -f /etc/argo-node/bbr-conf-orig.txt ) ) ]]; then
     echo "警告：有恢复未成功，保留 /etc/argo-node 下恢复备份（unit-orig/ 与 BBR 备份），其余配置已删；修复后可手动恢复再删该目录"
     find /etc/argo-node -mindepth 1 -maxdepth 1 ! -name 'unit-orig' ! -name 'bbr-prev.txt' ! -name 'bbr-conf-orig.txt' -exec rm -rf {} + 2>/dev/null || true
   else
-    [[ "$_bbr_ok" == 0 ]] && echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
+    [[ "$_bbr_had" == 0 ]] && echo "无 BBR 原始记录且配置非脚本所有，不动 BBR 配置与当前参数"
     rm -rf /etc/argo-node
   fi
   [[ "$reused" == 0 ]] && rm -rf /etc/cloudflared
+  # apt 源曾被脚本临时禁用（.bak-argo）且现无 .list：卸载时恢复，不留禁用状态
+  if [[ ! -f /etc/apt/sources.list.d/cloudflared.list && -f /etc/apt/sources.list.d/cloudflared.list.bak-argo ]]; then
+    mv /etc/apt/sources.list.d/cloudflared.list.bak-argo /etc/apt/sources.list.d/cloudflared.list \
+      && echo "已恢复被临时禁用的 cloudflared apt 源" \
+      || echo "警告：cloudflared apt 源备份恢复失败，保留 .bak-argo"
+  fi
   rm -f /usr/ArgoX-nd-summary.txt /usr/ArgoX-nd-clash.yaml
+  if [[ "$_keep_backups" == 1 || "$_bbr_ok" == 0 ]]; then
+    warn "卸载未完全成功：有恢复失败，备份已保留（见上方路径），修复后手动恢复再删；面板 Tunnel 自己删"
+    return 1
+  fi
   log "卸载完成（面板 Tunnel 自己删）"
 }
 do_reboot() {
@@ -1464,7 +1514,7 @@ if [[ -t 0 && "$DRY_RUN" == 0 && -z "${ASSUME_YES:-}" && -z "${MENU:-}" ]]; then
       1) do_system_update ;;
       2) do_bbr ;;
       3) break ;;
-      4) do_uninstall ;;
+      4) do_uninstall || warn "卸载未完全成功，见上方保留的备份路径" ;;
       5) do_reboot ;;
       0) exit 0 ;;
       *) printf '  %s只能选 1/2/3/4/5/0，重新输入%s\n' "$C_RED" "$C_RESET" ;;
@@ -2049,10 +2099,25 @@ trap 'warn "收到 SIGINT，停止安装"; exit 130' INT
 trap 'warn "收到 SIGTERM，停止安装"; exit 143' TERM
 
 # 切换隧道模式重跑时停掉另一种模式的旧服务，避免旧域名/路由残留（快照之后，失败可恢复启用状态）
+# 脚本自己的旧 unit/env 一并删（token 不留残留文件），非脚本所有的只停不停删
+_remove_own_unit() { # $1=svc：只停删脚本自己的 unit，非脚本所有的不动
+  local _f="/etc/systemd/system/$1.service"
+  if [[ -f "$_f" ]] && ! grep -q '^# ArgoX-nd managed$' "$_f"; then
+    warn "$1.service 非脚本所有，模式切换不停止/删除用户服务"
+    return 0
+  fi
+  systemctl disable --now "$1" >/dev/null 2>&1 || true
+  rm -f "$_f"
+}
 if [[ "$TUNNEL_MODE" == fixed ]]; then
-  systemctl disable --now argo-quick-tunnel argo-dispatch >/dev/null 2>&1 || true
+  _remove_own_unit argo-quick-tunnel
+  _remove_own_unit argo-dispatch
+  rm -f "$CONFIG_DIR/dispatch.env"
+  systemctl daemon-reload >/dev/null 2>&1 || true
 else
-  systemctl disable --now cloudflared >/dev/null 2>&1 || true
+  _remove_own_unit cloudflared
+  rm -f "$CONFIG_DIR/cloudflared.env" "$CONFIG_DIR/reused-tunnel"
+  systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 
 # ---------- 系统准备 ----------
@@ -2183,7 +2248,6 @@ install -m 600 "$TMPDIR_WORK/config.json" "$CONFIG_DIR/config.json"
 cat >/etc/systemd/system/argo-node.service <<EOF
 [Unit]
 Description=Argo Node (VLESS+WS / VLESS+XHTTP via Cloudflare Tunnel)
-# ArgoX-nd managed
 # ArgoX-nd managed
 After=network.target nss-lookup.target
 
@@ -2400,7 +2464,6 @@ DISPATCH_ENV_EOF
 [Unit]
 Description=Argo Node Path Dispatcher (quick tunnel)
 # ArgoX-nd managed
-# ArgoX-nd managed
 After=network.target
 
 [Service]
@@ -2425,7 +2488,6 @@ DISPATCH_SVC_EOF
   cat >/etc/systemd/system/argo-quick-tunnel.service <<QUICK_SVC_EOF
 [Unit]
 Description=Argo Quick Tunnel (trycloudflare)
-# ArgoX-nd managed
 # ArgoX-nd managed
 After=network.target argo-dispatch.service
 
@@ -2474,7 +2536,6 @@ elif [[ -n "${TUNNEL_TOKEN:-}" ]]; then
   cat >/etc/systemd/system/cloudflared.service <<CF_SVC_EOF
 [Unit]
 Description=Cloudflare Tunnel (ArgoX-nd)
-# ArgoX-nd managed
 # ArgoX-nd managed
 After=network.target
 
@@ -2605,10 +2666,11 @@ Clash 短链:  $SUB_CLASH_URL
 "
   log "订阅短链已开启并自测通过（本地 $SUB_PORT，经 Tunnel 暴露）"
 else
-  # 只停脚本自己的 sub unit；同名用户 unit（已备份待卸载还原）不动
+  # 只停删脚本自己的 sub unit；同名用户 unit（已备份待卸载还原）不动
   if [[ ! -f /etc/systemd/system/argo-node-sub.service ]] || grep -q '^# ArgoX-nd managed$' /etc/systemd/system/argo-node-sub.service; then
-    systemctl stop argo-node-sub >/dev/null 2>&1 || true
-    systemctl disable argo-node-sub >/dev/null 2>&1 || true
+    systemctl disable --now argo-node-sub >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/argo-node-sub.service
+    systemctl daemon-reload >/dev/null 2>&1 || true
   else
     warn "argo-node-sub.service 非脚本所有（SUB_MODE=off），不停止/禁用用户服务"
   fi
